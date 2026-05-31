@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/tickets.escalated.v1",
+  "title": "tickets.escalated v1",
+  "description": "Emitted when a ticket is escalated — either automatically by the SLA engine on breach, or manually by an agent/supervisor.",
+  "x-producers": ["sla-engine", "ticket-svc"],
+  "x-consumers": ["dashboard-ws", "audit-svc", "analytics", "notification-dispatcher"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "tickets.escalated" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "escalation_id", "to_user_id", "reason", "escalation_level"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "escalation_id": { "type": "string", "format": "uuid" },
+            "from_user_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Null when triggered by SLA engine (system-initiated)."
+            },
+            "to_user_id": { "type": "string", "format": "uuid" },
+            "reason": {
+              "type": "string",
+              "enum": ["sla_breach_imminent", "sla_breach", "severity_increase", "manual_supervisor", "manual_agent", "customer_request", "regulatory_priority", "fraud_suspected"]
+            },
+            "reason_detail": {
+              "type": ["string", "null"],
+              "description": "Free-form context, e.g. 'SLA breach in 30 minutes'."
+            },
+            "escalation_level": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5,
+              "description": "1=L1 supervisor; 2=L2; 3=ops manager; 4=compliance; 5=branch/regional head."
+            },
+            "previous_assignee_user_id": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

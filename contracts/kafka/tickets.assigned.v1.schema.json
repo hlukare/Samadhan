@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/tickets.assigned.v1",
+  "title": "tickets.assigned v1",
+  "description": "Emitted by Routing Engine when a ticket is assigned (or reassigned) to an agent. Drives dashboard updates and agent queues.",
+  "x-producers": ["routing-engine"],
+  "x-consumers": ["dashboard-ws", "audit-svc", "analytics"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "tickets.assigned" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "assignee_user_id", "queue_id", "assigned_by", "assignment_id"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "assignment_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "New row in ticket_assignments."
+            },
+            "assignee_user_id": { "type": "string", "format": "uuid" },
+            "queue_id": { "type": "string", "format": "uuid" },
+            "queue_name": {
+              "type": "string",
+              "description": "Denormalized for downstream convenience, e.g. 'upi-disputes-l1'."
+            },
+            "assigned_by": {
+              "type": "string",
+              "description": "user_id (UUID) OR the string 'system' for routing-engine auto-assignment."
+            },
+            "previous_assignee_user_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Set when this is a reassignment."
+            },
+            "reason": {
+              "type": "string",
+              "enum": ["initial_assignment", "reassignment_manual", "reassignment_skill", "reassignment_escalation", "reassignment_load_balance"]
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

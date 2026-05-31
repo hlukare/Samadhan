@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/audit.events.v1",
+  "title": "audit.events v1",
+  "description": "Append-only operational audit event. Hash-chained: this_hash = SHA256(prev_hash || canonical_json(payload)). Audit-svc validates the chain on ingest and rejects breaks. NEVER for auth events — those go on auth.events.",
+  "x-producers": ["*all services*"],
+  "x-consumers": ["audit-svc"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "audit.events" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["scope", "actor_type", "action", "this_hash", "prev_hash"],
+          "properties": {
+            "scope": {
+              "type": "string",
+              "enum": ["ticket", "system", "auth", "config", "ai_decision"],
+              "description": "ticket=ticket-scoped (ticket_id required); system=cross-cutting; auth=auth-event mirror; config=admin config change; ai_decision=AI choice (incl. confidence override)."
+            },
+            "ticket_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Required when scope='ticket' or 'ai_decision' (if ticket-tied)."
+            },
+            "actor_type": {
+              "type": "string",
+              "enum": ["ai", "agent", "supervisor", "compliance", "admin", "system", "customer"]
+            },
+            "actor_id": {
+              "type": ["string", "null"],
+              "description": "user_id for human actors; service name for system actors; null for customer (no auth)."
+            },
+            "action": {
+              "type": "string",
+              "description": "Documented action verb. Documented values in /docs/audit-actions.md. New actions added by minor bump.",
+              "examples": [
+                "ticket.created", "ticket.merged", "ticket.assigned", "ticket.escalated",
+                "ticket.closed", "ticket.reopened",
+                "draft.generated", "draft.edited", "draft.approved", "draft.rejected",
+                "reply.sent", "reply.failed",
+                "ai.confidence_override", "ai.triage_corrected",
+                "rbi_annexure.generated", "rbi_annexure.submitted",
+                "policy.changed", "user.role_changed"
+              ]
+            },
+            "before": {
+              "type": ["object", "null"],
+              "description": "State snapshot before this action. Field set varies by action.",
+              "additionalProperties": true
+            },
+            "after": {
+              "type": ["object", "null"],
+              "description": "State snapshot after this action. Field set varies by action.",
+              "additionalProperties": true
+            },
+            "this_hash": {
+              "type": "string",
+              "description": "SHA-256 hex of canonical(prev_hash || canonical_payload_without_this_hash). 64 chars.",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "prev_hash": {
+              "type": "string",
+              "description": "this_hash of the previous audit event in the chain. Genesis = 64 zero chars.",
+              "pattern": "^[a-f0-9]{64}$"
+            },
+            "ip_address": { "type": ["string", "null"] },
+            "user_agent": { "type": ["string", "null"] },
+            "reason": {
+              "type": ["string", "null"],
+              "description": "Required for actions like ai.confidence_override, draft.rejected, ticket.reopened."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

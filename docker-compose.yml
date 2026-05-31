@@ -1,0 +1,729 @@
+# SAMADHAN — local development stack
+#
+# Brings up infrastructure services only (Postgres, Kafka, Redis, Qdrant,
+# MinIO, Dex). Application services (gateway, ai-service, frontend, mocks)
+# are layered on top in subsequent commits.
+#
+# Usage:  cp .env.example .env  &&  make up
+# Reset:  make reset   (DESTRUCTIVE — wipes named volumes)
+
+name: samadhan
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: samadhan-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-samadhan}
+      POSTGRES_USER: ${POSTGRES_USER:-samadhan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}
+    ports:
+      - "${POSTGRES_HOST_PORT:-15432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:3.9.2
+    container_name: samadhan-kafka
+    restart: unless-stopped
+    environment:
+      # KRaft mode (no Zookeeper). Apache Kafka official image env var names.
+      KAFKA_NODE_ID: "1"
+      KAFKA_PROCESS_ROLES: "broker,controller"
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
+      KAFKA_LISTENERS: "PLAINTEXT://:9092,CONTROLLER://:9093"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
+      KAFKA_INTER_BROKER_LISTENER_NAME: "PLAINTEXT"
+      # Dev-friendly defaults — tighten for prod
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_DEFAULT_REPLICATION_FACTOR: "1"
+      CLUSTER_ID: "samadhan-kraft-cluster-id-01"
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 30s
+
+  kafka-init:
+    # One-shot: pre-creates every topic listed in contracts/kafka/. Without
+    # this, consumers that start before their topic exists block on metadata
+    # forever, and the first producer write to a new topic fails with
+    # "Unknown Topic Or Partition".
+    image: apache/kafka:3.9.2
+    container_name: samadhan-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        for t in \
+          complaints.raw.v1 \
+          complaints.identified.v1 \
+          complaints.unified.v1 \
+          complaints.triaged.v1 \
+          replies.ready.v1 \
+          replies.sent.v1 \
+          tickets.assigned.v1 \
+          tickets.escalated.v1 \
+          tickets.resolved.v1 \
+          incidents.detected.v1 \
+          ops.action.requested.v1 \
+          ops.action.completed.v1 \
+          agent.completed.v1 \
+          incidents.detected.v1 \
+          audit.events.v1 \
+          auth.events.v1; do
+            /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 \
+                --create --if-not-exists --topic "$$t" \
+                --partitions 1 --replication-factor 1
+        done
+        echo "topics ready"
+
+  redis:
+    image: redis:7-alpine
+    container_name: samadhan-redis
+    restart: unless-stopped
+    command: ["redis-server", "--save", "60", "1", "--loglevel", "warning"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  qdrant:
+    image: qdrant/qdrant:v1.11.0
+    container_name: samadhan-qdrant
+    restart: unless-stopped
+    ports:
+      - "6333:6333"   # REST
+      - "6334:6334"   # gRPC
+    volumes:
+      - qdrant_data:/qdrant/storage
+    # Qdrant uses a distroless base — no shell — so we rely on start_period
+    # and `condition: service_started` for dependents.
+
+  minio:
+    image: minio/minio:RELEASE.2024-10-13T13-34-11Z
+    container_name: samadhan-minio
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:?MINIO_ACCESS_KEY must be set in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?MINIO_SECRET_KEY must be set in .env}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  clamav:
+    # P1b — attachment policy scanner. clamd listens on TCP 3310 for INSTREAM
+    # scans. Image ships bundled signatures so the container starts fast;
+    # freshclam is disabled (we don't need live signature updates for a demo).
+    image: clamav/clamav:1.4
+    container_name: samadhan-clamav
+    restart: unless-stopped
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "true"   # don't run the signature-update daemon
+      CLAMD_STARTUP_TIMEOUT: "300"   # bundled-DB cold start is ~60s
+    volumes:
+      - clamav_data:/var/lib/clamav
+    # Only exposed inside the compose network; no host port.
+    healthcheck:
+      # `clamdscan --ping 1` returns 0 once clamd is accepting connections.
+      test: ["CMD-SHELL", "clamdscan --ping 1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+      start_period: 90s
+
+  dex:
+    image: dexidp/dex:v2.41.1
+    container_name: samadhan-dex
+    restart: unless-stopped
+    command: ["dex", "serve", "/etc/dex/config.yaml"]
+    volumes:
+      - ./ops/dex/config.yaml:/etc/dex/config.yaml:ro
+    ports:
+      - "5556:5556"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:5556/dex/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  identity-svc:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: identity-svc
+    image: samadhan/identity-svc:dev
+    container_name: samadhan-identity-svc
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  ticket-svc:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ticket-svc
+    image: samadhan/ticket-svc:dev
+    container_name: samadhan-ticket-svc
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  ops-actioner:
+    # Mock downstream-action processor for Ops Spec §5 class-B actions.
+    # Consumes ops.action.requested.v1 → simulated delay → publishes
+    # ops.action.completed.v1. Does not touch Postgres — ticket-svc owns
+    # the ops_actions table.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ops-actioner
+    image: samadhan/ops-actioner:dev
+    container_name: samadhan-ops-actioner
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      OPS_ACTIONER_DELAY_SECONDS: ${OPS_ACTIONER_DELAY_SECONDS:-3}
+      OPS_ACTIONER_FAILURE_RATE: ${OPS_ACTIONER_FAILURE_RATE:-0}
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+
+  cluster-detector:
+    # M11 surge cluster detector (Ops Spec §12 case 7).
+    # Periodically scans recent tickets, groups by (geo_city, category),
+    # creates an incident + publishes incidents.detected.v1 when a bucket
+    # crosses CLUSTER_THRESHOLD within CLUSTER_WINDOW_MINUTES.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: cluster-detector
+    image: samadhan/cluster-detector:dev
+    container_name: samadhan-cluster-detector
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      CLUSTER_TICK_INTERVAL_SECONDS: ${CLUSTER_TICK_INTERVAL_SECONDS:-30}
+      CLUSTER_WINDOW_MINUTES: ${CLUSTER_WINDOW_MINUTES:-10}
+      CLUSTER_THRESHOLD: ${CLUSTER_THRESHOLD:-5}
+      CLUSTER_INCIDENT_RECENCY_MINUTES: ${CLUSTER_INCIDENT_RECENCY_MINUTES:-30}
+      TENANT_ID: ${TENANT_ID:-ubi}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  scheduler:
+    # Background clock: SLA start/warn/breach, Class-C-unpicked escalation,
+    # and auto-close of resolved tickets. Ops Spec §4, §8, §10. DB-only,
+    # idempotent per tick.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: scheduler
+    image: samadhan/scheduler:dev
+    container_name: samadhan-scheduler
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      SCHED_TICK_INTERVAL_SECONDS: ${SCHED_TICK_INTERVAL_SECONDS:-30}
+      CLASS_C_UNPICKED_MINUTES: ${CLASS_C_UNPICKED_MINUTES:-15}
+      # Default 7 days (Ops Spec §10). Lower it for a live auto-close demo.
+      AUTOCLOSE_AFTER_MINUTES: ${AUTOCLOSE_AFTER_MINUTES:-10080}
+      TENANT_ID: ${TENANT_ID:-ubi}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  redaction-job:
+    # M6 DPDP erasure sweep (Ops Spec §11.3). Not started by `make up`; runs
+    # only under the `redaction` profile via `make m6-redact`. Idempotent —
+    # safe to invoke repeatedly. The job exits after processing its batch.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: redaction-job
+    image: samadhan/redaction-job:dev
+    profiles: ["redaction"]
+    restart: "no"
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      LEGAL_HOLD_DAYS: ${LEGAL_HOLD_DAYS:-0}
+      BATCH_LIMIT: ${BATCH_LIMIT:-100}
+      # P1b: after the Postgres wipe, the job deletes MinIO attachment blobs
+      # owned by the customer. Optional — when MinIO env is missing the job
+      # logs every URI as object_delete_skipped and continues.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ingestion-whatsapp:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-whatsapp
+    image: samadhan/ingestion-whatsapp:dev
+    container_name: samadhan-ingestion-whatsapp
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      # M3: idempotency log + shadow for dropped events
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      # M20 spam rate-cap (Redis token bucket).
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
+      SPAM_BURST_WINDOW_SECONDS: ${SPAM_BURST_WINDOW_SECONDS:-60}
+      SPAM_SUSTAINED_LIMIT: ${SPAM_SUSTAINED_LIMIT:-100}
+      SPAM_SUSTAINED_WINDOW_SECONDS: ${SPAM_SUSTAINED_WINDOW_SECONDS:-3600}
+      # P1b attachment policy (MinIO + clamd).
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+      CLAMD_ADDR: ${CLAMD_ADDR:-clamav:3310}
+      ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
+      ATTACHMENT_MAX_TOTAL_BYTES: ${ATTACHMENT_MAX_TOTAL_BYTES:-26214400}
+      ATTACHMENT_WHITELIST_CONTENT_TYPES: ${ATTACHMENT_WHITELIST_CONTENT_TYPES:-text/plain,image/jpeg,image/png,application/pdf,audio/mpeg,audio/wav,audio/ogg,audio/mp4}
+    ports:
+      - "${WHATSAPP_HOST_PORT:-8081}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  ingestion-email:
+    # M12 email inbound (SendGrid / Postmark / Mailgun style webhook).
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-email
+    image: samadhan/ingestion-email:dev
+    container_name: samadhan-ingestion-email
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      EMAIL_WEBHOOK_SECRET: ${EMAIL_WEBHOOK_SECRET:-}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      # M20 spam rate-cap + RFC 3834 auto-reply gate.
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
+      SPAM_BURST_WINDOW_SECONDS: ${SPAM_BURST_WINDOW_SECONDS:-60}
+      SPAM_SUSTAINED_LIMIT: ${SPAM_SUSTAINED_LIMIT:-100}
+      SPAM_SUSTAINED_WINDOW_SECONDS: ${SPAM_SUSTAINED_WINDOW_SECONDS:-3600}
+      # P1b attachment policy.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+      CLAMD_ADDR: ${CLAMD_ADDR:-clamav:3310}
+      ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
+      ATTACHMENT_MAX_TOTAL_BYTES: ${ATTACHMENT_MAX_TOTAL_BYTES:-26214400}
+      ATTACHMENT_WHITELIST_CONTENT_TYPES: ${ATTACHMENT_WHITELIST_CONTENT_TYPES:-text/plain,image/jpeg,image/png,application/pdf,audio/mpeg,audio/wav,audio/ogg,audio/mp4}
+    ports:
+      - "8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  mailpit:
+    # M18: dev SMTP relay. Captures every email the notification-dispatcher
+    # tries to send and serves them at http://localhost:8025 — no auth, no
+    # TLS, no relay. Production swaps this for the bank's SMTP gateway.
+    image: axllent/mailpit:v1.20
+    container_name: samadhan-mailpit
+    restart: unless-stopped
+    environment:
+      MP_MAX_MESSAGES: "5000"
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
+    ports:
+      - "${MAILPIT_SMTP_HOST_PORT:-1025}:1025"
+      - "${MAILPIT_UI_HOST_PORT:-8025}:8025"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8025/"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  notification-dispatcher:
+    # M18: the only writer of outbound_messages. Consumes replies.ready.v1
+    # (auto-send branch) and exposes POST /v1/internal/dispatch for the
+    # gateway's HITL forward.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: notification-dispatcher
+    image: samadhan/notification-dispatcher:dev
+    container_name: samadhan-notification-dispatcher
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      SMTP_ADDR: ${SMTP_ADDR:-mailpit:1025}
+      SMTP_FROM: ${SMTP_FROM:-complaints@samadhan.in}
+      TENANT_ID: ${TENANT_ID:-ubi}
+      # Real WhatsApp Cloud API outbound. When both are set the dispatcher
+      # sends via Meta's Graph API; otherwise it falls back to the stub.
+      WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_GRAPH_VERSION: ${WHATSAPP_GRAPH_VERSION:-v21.0}
+    ports:
+      - "${DISPATCHER_HOST_PORT:-8084}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_healthy
+
+  ingestion-branch:
+    # M20: staff-recorded walk-in intake. Gateway forwards POST /v1/walk-in/intake
+    # here after JWT + role gating. Channel = "branch" (trusted; spam-cap skipped).
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-branch
+    image: samadhan/ingestion-branch:dev
+    container_name: samadhan-ingestion-branch
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      # P1b: staged attachments are promoted from MinIO _staging into the
+      # canonical attachments/<channel>/... path after passing clamd + policy.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+      CLAMD_ADDR: ${CLAMD_ADDR:-clamav:3310}
+      ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
+      ATTACHMENT_MAX_TOTAL_BYTES: ${ATTACHMENT_MAX_TOTAL_BYTES:-26214400}
+      ATTACHMENT_WHITELIST_CONTENT_TYPES: ${ATTACHMENT_WHITELIST_CONTENT_TYPES:-text/plain,image/jpeg,image/png,application/pdf,audio/mpeg,audio/wav,audio/ogg,audio/mp4}
+    ports:
+      - "${BRANCH_HOST_PORT:-8085}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      minio:
+        condition: service_healthy
+
+  ingestion-twitter:
+    # M20: Twitter / X DM inbound (Account Activity API webhook shape).
+    # Includes CRC handshake handler (GET) + DM events (POST). Spam-cap on.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-twitter
+    image: samadhan/ingestion-twitter:dev
+    container_name: samadhan-ingestion-twitter
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      TWITTER_APP_SECRET: ${TWITTER_APP_SECRET:-}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
+      SPAM_BURST_WINDOW_SECONDS: ${SPAM_BURST_WINDOW_SECONDS:-60}
+      SPAM_SUSTAINED_LIMIT: ${SPAM_SUSTAINED_LIMIT:-100}
+      SPAM_SUSTAINED_WINDOW_SECONDS: ${SPAM_SUSTAINED_WINDOW_SECONDS:-3600}
+    ports:
+      - "${TWITTER_HOST_PORT:-8086}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  ingestion-rbi-cms:
+    # M12 RBI CMS portal intake relay.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-rbi-cms
+    image: samadhan/ingestion-rbi-cms:dev
+    container_name: samadhan-ingestion-rbi-cms
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      RBI_CMS_RELAY_SECRET: ${RBI_CMS_RELAY_SECRET:-}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+    ports:
+      - "8083:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+
+  gateway:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: gateway
+    image: samadhan/gateway:dev
+    container_name: samadhan-gateway
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DEX_ISSUER_URL: ${DEX_ISSUER_URL}
+      JWT_AUDIENCE: ${JWT_AUDIENCE}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      # M18 HITL send: gateway proxies POST /v1/tickets/{id}/send-draft here.
+      DISPATCHER_URL: ${DISPATCHER_URL:-http://notification-dispatcher:8080/v1/internal/dispatch}
+      # M20 walk-in intake: gateway proxies POST /v1/walk-in/intake here.
+      BRANCH_INGEST_URL: ${BRANCH_INGEST_URL:-http://ingestion-branch:8080/branch/walk-in}
+      # RBI CMS two-way: gateway submits Annexure-A + syncs status here.
+      RBI_CMS_URL: ${RBI_CMS_URL:-http://mock-rbi-cms:8080}
+      # P1b walk-in attachment upload: streams to MinIO staging.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+      ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
+      TENANT_ID: ${TENANT_ID:-ubi}
+    ports:
+      - "8080:8080"
+    depends_on:
+      dex:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    # No in-container healthcheck: the distroless base image has no shell or
+    # tools. The host-side check is `curl http://localhost:8080/health`, run by
+    # CI / smoke tests. Adding `grpc_health_probe` or similar is deferred.
+
+  # Mock RBI Complaint Management System (regulator portal) for the OUTBOUND
+  # direction: the gateway submits Annexure-A here and syncs status back.
+  # In production this is replaced by UBI's real RBI CMS integration.
+  mock-rbi-cms:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: mock-rbi-cms
+    image: samadhan/mock-rbi-cms:dev
+    container_name: samadhan-mock-rbi-cms
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "${RBI_CMS_HOST_PORT:-8093}:8080"
+
+  ai-service:
+    build:
+      context: ./ai-service
+    image: samadhan/ai-service:dev
+    container_name: samadhan-ai-service
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DEX_ISSUER_URL: ${DEX_ISSUER_URL}
+      JWT_AUDIENCE: ${JWT_AUDIENCE}
+      LLM_PROVIDER: ${LLM_PROVIDER:-stub}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-llama-3.3-70b-versatile}
+      GROQ_MAX_RETRIES: ${GROQ_MAX_RETRIES:-0}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+      GEMINI_MAX_RETRIES: ${GEMINI_MAX_RETRIES:-0}
+      # Ollama (host-side daemon). host.docker.internal resolves to the
+      # host via the extra_hosts mapping below.
+      OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:14b}
+      AUTO_SEND_CONFIDENCE_THRESHOLD: ${AUTO_SEND_CONFIDENCE_THRESHOLD:-0.85}
+      # M1: triage worker consumes complaints.unified.v1 → publishes complaints.triaged.v1
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      ENABLE_TRIAGE_WORKER: ${ENABLE_TRIAGE_WORKER:-true}
+      ENABLE_AGENT_WORKER: ${ENABLE_AGENT_WORKER:-true}
+      ENABLE_DRAFTER_WORKER: ${ENABLE_DRAFTER_WORKER:-true}
+      # M3: multilingual ONNX embeddings (fastembed) + Qdrant intent index
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fastembed}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-intfloat/multilingual-e5-large}
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_INTENT_COLLECTION: ${QDRANT_INTENT_COLLECTION:-ticket_intent_vectors}
+      ENABLE_QDRANT_INDEXING: ${ENABLE_QDRANT_INDEXING:-true}
+      # M7: only the rag indexer touches Postgres; runtime /v1/rag/search is DB-free.
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      # M10: Annexure-A PDFs are uploaded to MinIO.
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+    ports:
+      - "8000:8000"
+    volumes:
+      # Persist the fastembed model cache across container recreates so the
+      # ~1 GB multilingual-e5-large ONNX model only downloads once.
+      # fastembed defaults to /tmp/fastembed_cache (NOT ~/.cache despite the
+      # name), so we mount the volume there. /home/svc/.cache/huggingface
+      # is also covered for any HF Hub use outside fastembed's wrapper.
+      - ai_model_cache:/tmp/fastembed_cache
+      - ai_hf_cache:/home/svc/.cache
+    depends_on:
+      dex:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      qdrant:
+        condition: service_started
+    # Linux Docker doesn't auto-resolve host.docker.internal; this maps it
+    # to the host gateway so OLLAMA_URL=http://host.docker.internal:11434
+    # reaches the host-side ollama daemon.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    build:
+      context: ./frontend
+    image: samadhan/frontend:dev
+    container_name: samadhan-frontend
+    restart: unless-stopped
+    environment:
+      NEXTAUTH_URL: ${NEXTAUTH_URL:-http://localhost:3000}
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      DEX_ISSUER_URL: ${DEX_ISSUER_URL}
+      DEX_CLIENT_ID: ${DEX_CLIENT_ID:-samadhan-dashboard}
+      DEX_CLIENT_SECRET: ${DEX_CLIENT_SECRET:-samadhan-dashboard-secret-change-in-prod}
+      # Server-side: Next.js inside Docker resolves the gateway by service name.
+      API_BASE_URL: ${API_BASE_URL:-http://gateway:8080}
+      # Browser-side: same URL but reachable from the host.
+      NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-http://localhost:8080}
+      # ai-service is reached server-side (via the Next route handler) for
+      # M10 Annexure-A generation + download.
+      AI_SERVICE_BASE_URL: ${AI_SERVICE_BASE_URL:-http://ai-service:8000}
+      # Mock customer-channel UI (/mock) reaches each ingestion adapter
+      # server-side. Browser never sees these URLs.
+      MOCK_WHATSAPP_URL: ${MOCK_WHATSAPP_URL:-http://ingestion-whatsapp:8080/webhook/whatsapp}
+      MOCK_EMAIL_URL: ${MOCK_EMAIL_URL:-http://ingestion-email:8080/webhook/email}
+      MOCK_RBI_CMS_URL: ${MOCK_RBI_CMS_URL:-http://ingestion-rbi-cms:8080/cms/intake}
+      MOCK_TWITTER_URL: ${MOCK_TWITTER_URL:-http://ingestion-twitter:8080/webhook/twitter}
+    ports:
+      - "3000:3000"
+    depends_on:
+      dex:
+        condition: service_healthy
+    healthcheck:
+      # Use node (always present) and explicit IPv4 — alpine wget resolves
+      # `localhost` to ::1 first while Next.js binds IPv4 only.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  postgres_data:
+  kafka_data:
+  redis_data:
+  qdrant_data:
+  minio_data:
+  clamav_data:
+  ai_model_cache:
+  ai_hf_cache:
+
+networks:
+  default:
+    name: samadhan

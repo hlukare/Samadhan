@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/incidents.detected.v1",
+  "title": "incidents.detected v1",
+  "description": "Emitted by the cluster-detector when a statistically significant cluster of related tickets is detected (e.g., UPI outage in a city). Triggers ops alerting BEFORE call center floods.",
+  "x-producers": ["cluster-detector"],
+  "x-consumers": ["dashboard-ws", "notification-dispatcher", "audit-svc", "analytics"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "incidents.detected" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["incident_id", "severity", "affected_product", "affected_ticket_count", "pattern_detected_at"],
+          "properties": {
+            "incident_id": { "type": "string", "format": "uuid" },
+            "severity": {
+              "type": "string",
+              "enum": ["P0", "P1", "P2", "P3", "P4"],
+              "description": "Severity based on affected count + geo concentration + product criticality."
+            },
+            "root_cause_hypothesis": {
+              "type": ["string", "null"],
+              "description": "AI's inferred root cause, e.g. 'NPCI UPI switch latency spike in Pune'."
+            },
+            "affected_geo": {
+              "type": "object",
+              "description": "Geographic concentration of affected tickets. Null fields = nationwide.",
+              "properties": {
+                "city": { "type": ["string", "null"] },
+                "state": { "type": ["string", "null"] },
+                "pincode": { "type": ["string", "null"], "pattern": "^[1-9][0-9]{5}$" }
+              }
+            },
+            "affected_product": {
+              "type": "string",
+              "description": "Echo of triage product enum."
+            },
+            "affected_category": {
+              "type": ["string", "null"],
+              "description": "Echo of triage category if uniform across cluster."
+            },
+            "affected_ticket_count": { "type": "integer", "minimum": 2 },
+            "affected_customer_count": { "type": "integer", "minimum": 0 },
+            "sample_ticket_ids": {
+              "type": "array",
+              "description": "Up to 10 sample ticket_ids for ops investigation.",
+              "items": { "type": "string", "format": "uuid" },
+              "maxItems": 10
+            },
+            "pattern_detected_at": { "type": "string", "format": "date-time" },
+            "first_ticket_at": { "type": "string", "format": "date-time" },
+            "detection_method": {
+              "type": "string",
+              "enum": ["geo_time_cluster", "category_rate_anomaly", "transaction_ref_overlap", "manual"],
+              "description": "Algorithm that detected this cluster."
+            },
+            "ops_alert_channels": {
+              "type": "array",
+              "description": "Channels to notify (configurable per severity).",
+              "items": { "type": "string", "enum": ["dashboard", "slack", "email", "sms_oncall", "pagerduty"] }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/replies.ready.v1",
+  "title": "replies.ready v1",
+  "description": "Emitted by the AI agent loop once a draft reply is generated. The auto_send flag determines whether Notification Dispatcher sends it directly or the Routing Engine assigns it to an agent queue for review.",
+  "x-producers": ["ai-service"],
+  "x-consumers": ["notification-dispatcher", "routing-engine", "ticket-svc"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "replies.ready" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "draft_id", "channel", "recipient", "language", "body", "confidence", "auto_send", "model_fingerprint"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "draft_id": { "type": "string", "format": "uuid" },
+            "channel": {
+              "type": "string",
+              "description": "Channel the reply should be dispatched on. Determined by reply-channel rules (see master plan §7.3).",
+              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter"]
+            },
+            "recipient": {
+              "type": "object",
+              "description": "Destination identifiers. At least one MUST be present matching the channel.",
+              "properties": {
+                "phone": { "type": ["string", "null"], "pattern": "^\\+?[0-9]{10,15}$" },
+                "email": { "type": ["string", "null"], "format": "email" },
+                "whatsapp_number": { "type": ["string", "null"], "pattern": "^\\+?[0-9]{10,15}$" },
+                "twitter_handle": { "type": ["string", "null"] },
+                "rbi_cms_complaint_id": { "type": ["string", "null"] },
+                "postal_address": { "type": ["string", "null"] }
+              }
+            },
+            "language": {
+              "type": "string",
+              "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$"
+            },
+            "subject": {
+              "type": ["string", "null"],
+              "description": "Required for email channel; null for others."
+            },
+            "body": {
+              "type": "string",
+              "description": "Final reply text, in the target language.",
+              "maxLength": 50000
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Agent loop's confidence in the reply quality. Drives auto_send."
+            },
+            "auto_send": {
+              "type": "boolean",
+              "description": "If true, Notification Dispatcher sends without HITL. Configured threshold: confidence >= 0.85 AND no fraud/RBI-critical category overrides."
+            },
+            "auto_send_threshold_used": {
+              "type": "number",
+              "description": "The threshold value at decision time (for audit). Default 0.85.",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "citations": {
+              "type": "array",
+              "description": "RAG citations grounding this reply. Empty array allowed for purely templated replies.",
+              "items": {
+                "type": "object",
+                "required": ["passage", "relevance"],
+                "properties": {
+                  "circular_id": { "type": ["string", "null"], "format": "uuid" },
+                  "sop_id": { "type": ["string", "null"], "format": "uuid" },
+                  "passage": { "type": "string", "description": "The retrieved chunk text." },
+                  "passage_paragraph": { "type": ["string", "null"], "description": "Paragraph reference, e.g. 'Para 7.2'." },
+                  "relevance": { "type": "number", "minimum": 0, "maximum": 1 }
+                }
+              }
+            },
+            "agent_trace": {
+              "type": ["array", "null"],
+              "description": "LangGraph execution trace (tool calls + intermediate steps). Optional for compactness; included for audit-required tickets.",
+              "items": {
+                "type": "object",
+                "required": ["step", "kind"],
+                "properties": {
+                  "step": { "type": "integer", "minimum": 0 },
+                  "kind": { "type": "string", "enum": ["llm", "tool_call", "tool_result", "decision"] },
+                  "tool_name": { "type": ["string", "null"] },
+                  "input": { "type": ["object", "null"], "additionalProperties": true },
+                  "output": { "type": ["object", "null"], "additionalProperties": true },
+                  "latency_ms": { "type": ["number", "null"], "minimum": 0 }
+                }
+              }
+            },
+            "tokens_used": {
+              "type": "object",
+              "properties": {
+                "input": { "type": "integer", "minimum": 0 },
+                "output": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "model_fingerprint": {
+              "type": "object",
+              "required": ["model_name", "model_version", "prompt_version"],
+              "properties": {
+                "model_name": { "type": "string" },
+                "model_version": { "type": "string" },
+                "prompt_version": { "type": "string" },
+                "provider": { "type": "string", "enum": ["groq", "anthropic", "openai", "ollama-local", "vllm-local"] }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

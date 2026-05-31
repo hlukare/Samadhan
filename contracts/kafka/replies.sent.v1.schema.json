@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/replies.sent.v1",
+  "title": "replies.sent v1",
+  "description": "Emitted by Notification Dispatcher AFTER successful channel API call. Status may evolve via delivery webhooks (delivered, read) and is updated in outbound_messages table — but this event fires once at the initial send.",
+  "x-producers": ["notification-dispatcher"],
+  "x-consumers": ["audit-svc", "analytics", "sla-engine"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "replies.sent" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "draft_id", "outbound_message_id", "channel", "idempotency_key", "delivery_status"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "draft_id": { "type": "string", "format": "uuid" },
+            "outbound_message_id": { "type": "string", "format": "uuid" },
+            "channel": {
+              "type": "string",
+              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter"]
+            },
+            "external_message_id": {
+              "type": ["string", "null"],
+              "description": "Channel-provided ID after send, e.g. WhatsApp wamid. Null if channel doesn't return one."
+            },
+            "idempotency_key": {
+              "type": "string",
+              "description": "SHA-256 hash of (ticket_id || draft_id || channel). Guarantees no double-send across retries."
+            },
+            "sent_by": {
+              "type": "string",
+              "description": "user_id of agent who sent it, or 'system' for auto-send.",
+              "default": "system"
+            },
+            "auto_sent": {
+              "type": "boolean",
+              "description": "True if this was an auto-send (confidence >= threshold), false if agent-reviewed."
+            },
+            "delivery_status": {
+              "type": "string",
+              "enum": ["queued", "sent", "delivered", "read", "failed"],
+              "description": "Status AT THE TIME OF EVENT EMISSION. Later updates persist in outbound_messages table only."
+            },
+            "error_code": {
+              "type": ["string", "null"],
+              "description": "Set when delivery_status='failed'."
+            },
+            "error_message": { "type": ["string", "null"] }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,923 @@
+openapi: 3.1.0
+info:
+  title: SAMADHAN AI Service API
+  version: 1.0.0
+  description: |
+    REST + Server-Sent Events interface to the Python AI service. Every endpoint is stateless and idempotent (where applicable via `Idempotency-Key` header).
+
+    **Forward-compatibility commitments:**
+    - Path versioned: `/v1/...`. Breaking changes ship under `/v2/...` with 90-day overlap.
+    - Responses include `model_fingerprint` so consumers can detect model swaps (Groq → Sarvam) without code changes.
+    - All enums documented; new values added by minor version bump.
+    - Requests accept unknown fields silently (forward compat); responses MAY include fields not listed (consumers must tolerate).
+
+    **Auth:** OAuth2 bearer (JWT) via Dex. Every request requires `Authorization: Bearer <jwt>`. JWT must have `aud=samadhan-ai` and a valid signature.
+  contact:
+    name: SAMADHAN Team
+  license:
+    name: Proprietary
+servers:
+  - url: http://ai-service:8000
+    description: Internal cluster URL (Go gateway proxies external traffic)
+  - url: http://localhost:8000
+    description: Local dev
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: triage
+    description: Classification of complaints
+  - name: embed
+    description: Vector embeddings
+  - name: rag
+    description: Retrieval over knowledge base
+  - name: draft
+    description: Reply generation
+  - name: agent
+    description: Full agent loop with tool calling
+  - name: health
+    description: Lifecycle endpoints
+
+paths:
+  /v1/triage:
+    post:
+      tags: [triage]
+      summary: Classify a complaint
+      description: |
+        Returns category, product, severity, sentiment, language, RBI-reportability, and rationale.
+        Stateless; does NOT persist. The caller (Go ticket-svc) is responsible for storing the result.
+      operationId: triageComplaint
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriageRequest'
+      responses:
+        '200':
+          description: Triage result
+          headers:
+            X-RateLimit-Limit:
+              $ref: '#/components/headers/RateLimitLimit'
+            X-RateLimit-Remaining:
+              $ref: '#/components/headers/RateLimitRemaining'
+            X-Request-Id:
+              $ref: '#/components/headers/ResponseRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriageResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamLLMUnavailable'
+
+  /v1/embed:
+    post:
+      tags: [embed]
+      summary: Embed one or more texts
+      description: |
+        Returns vector embeddings using the current embedding model (BGE-M3 by default).
+        Batched (N inputs → N vectors in same order). Use for dedup, RAG indexing, similar-ticket retrieval.
+      operationId: embedTexts
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TraceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EmbedRequest'
+      responses:
+        '200':
+          description: Embeddings (same order as inputs)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/rag/search:
+    post:
+      tags: [rag]
+      summary: Search the RAG corpus
+      description: |
+        Hybrid search (semantic + keyword) over `rbi_circulars` + `internal_sops`.
+        Returns top-K chunks with relevance scores and source pointers.
+      operationId: ragSearch
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TraceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RagSearchRequest'
+      responses:
+        '200':
+          description: Retrieved chunks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RagSearchResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/draft:
+    post:
+      tags: [draft]
+      summary: Generate a reply draft
+      description: |
+        Given a ticket context (triage + history + RAG hits), produce a reply draft in the target language.
+        Returns confidence + citations + tokens used. Does NOT decide auto_send (caller computes from policy).
+      operationId: generateDraft
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DraftRequest'
+      responses:
+        '200':
+          description: Reply draft
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DraftResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamLLMUnavailable'
+
+  /v1/agent/resolve:
+    post:
+      tags: [agent]
+      summary: Run the full LangGraph agent loop
+      description: |
+        End-to-end: triage → retrieve policy → call tools (check_transaction, fetch_customer, fetch_similar) → generate draft → score confidence → decide auto_send.
+
+        For long-running runs the consumer SHOULD prefer the SSE endpoint
+        `/v1/agent/resolve/stream` to receive intermediate tool-call events.
+        This endpoint blocks until completion (max 60s default; configurable via X-Agent-Max-Seconds).
+      operationId: agentResolve
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/TraceId'
+        - name: X-Agent-Max-Seconds
+          in: header
+          description: Hard cap on agent execution. Default 60. Capped at 120.
+          required: false
+          schema:
+            type: integer
+            minimum: 5
+            maximum: 120
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentResolveRequest'
+      responses:
+        '200':
+          description: Agent execution result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentResolveResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '408':
+          description: Agent exceeded max execution time
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/UpstreamLLMUnavailable'
+
+  /v1/agent/resolve/stream:
+    post:
+      tags: [agent]
+      summary: Run the agent loop and stream intermediate steps via SSE
+      description: |
+        Same as /v1/agent/resolve but emits Server-Sent Events for each tool call and decision point.
+        Final event has `event: result`. Errors emit `event: error`.
+
+        Useful for the dashboard "live agent trace" panel (future-proofed for streaming UI).
+      operationId: agentResolveStream
+      parameters:
+        - $ref: '#/components/parameters/RequestId'
+        - $ref: '#/components/parameters/TraceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentResolveRequest'
+      responses:
+        '200':
+          description: SSE stream of agent steps
+          content:
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  Stream of SSE messages. Each message has fields:
+                    event: step | result | error
+                    id: monotonic sequence
+                    data: <JSON object — see AgentStepEvent / AgentResolveResponse / Error>
+
+  /v1/health:
+    get:
+      tags: [health]
+      summary: Liveness probe
+      security: []
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [ok] }
+
+  /v1/ready:
+    get:
+      tags: [health]
+      summary: Readiness probe (LLM provider + Qdrant + DB reachable)
+      security: []
+      responses:
+        '200':
+          description: Ready to accept traffic
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+        '503':
+          description: Not ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReadinessResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: OAuth2 bearer JWT issued by Dex. Required `aud=samadhan-ai`, valid `exp`, RS256 signature.
+
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      description: Caller-supplied request ID for log correlation. UUID v4 recommended. Echoed in response.
+      required: false
+      schema:
+        type: string
+        format: uuid
+    TraceId:
+      name: X-Trace-Id
+      in: header
+      description: Distributed trace ID. Propagated to LLM call log + downstream services.
+      required: false
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      description: |
+        Idempotent retry key. If the same key was used within the last 24h, returns the cached prior response without re-running the operation.
+      required: false
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+
+  headers:
+    RateLimitLimit:
+      description: Rate limit ceiling for the calling token (per minute)
+      schema:
+        type: integer
+    RateLimitRemaining:
+      description: Calls remaining in the current minute
+      schema:
+        type: integer
+    ResponseRequestId:
+      description: Echo of the X-Request-Id header (or server-generated if absent)
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: Missing / invalid JWT
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Rate limit exceeded
+      headers:
+        Retry-After:
+          schema:
+            type: integer
+            description: Seconds to wait before retrying
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UpstreamLLMUnavailable:
+      description: LLM provider unreachable / circuit-broken
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    # ---------- Shared ----------
+    Error:
+      type: object
+      required: [error_code, message, trace_id]
+      properties:
+        error_code:
+          type: string
+          description: Machine-readable error key. Documented and stable across versions.
+          examples: [validation_failed, llm_unavailable, agent_timeout, unauthorized, rate_limited, internal]
+        message:
+          type: string
+          description: Human-readable message safe for logging. NEVER includes PII.
+        trace_id:
+          type: string
+          format: uuid
+        details:
+          type: object
+          description: Optional structured detail. Per-error-code shape.
+          additionalProperties: true
+
+    ModelFingerprint:
+      type: object
+      required: [model_name, model_version, prompt_version, provider]
+      properties:
+        model_name:
+          type: string
+          description: Model identifier, e.g. 'llama-3.3-70b-versatile' or 'sarvam-1-8b'.
+        model_version:
+          type: string
+        prompt_version:
+          type: string
+          description: Internal prompt-template version (e.g., 'triage.v1.2').
+        provider:
+          type: string
+          enum: [groq, anthropic, openai, ollama-local, vllm-local]
+
+    TokenUsage:
+      type: object
+      properties:
+        input:
+          type: integer
+          minimum: 0
+        output:
+          type: integer
+          minimum: 0
+        cost_micro_usd:
+          type: integer
+          minimum: 0
+          description: Approximate cost in micro-USD (1e-6 USD). Computed locally from token counts + tariff table.
+
+    Money:
+      type: object
+      required: [value_paise]
+      properties:
+        value_paise:
+          type: integer
+          description: Amount in paise (1/100 INR). Integer only — no floats.
+        currency:
+          type: string
+          default: INR
+
+    Channel:
+      type: string
+      description: Inbound / outbound channel. Same enum used everywhere.
+      enum:
+        - whatsapp
+        - email
+        - ivr
+        - rbi_cms
+        - twitter
+        - branch
+        - letter
+        - internet_banking
+        - mobile_app
+        - atm
+        - sms
+        - twitter_dm
+        - ivr_callback
+
+    Severity:
+      type: string
+      enum: [P0, P1, P2, P3, P4]
+
+    LanguageCode:
+      type: string
+      description: ISO 639-1 (plus 'mul' for code-switched/mixed).
+      pattern: ^[a-z]{2,3}(-[A-Z]{2})?$
+
+    ReadinessResponse:
+      type: object
+      required: [status, checks]
+      properties:
+        status:
+          type: string
+          enum: [ready, not_ready]
+        checks:
+          type: object
+          properties:
+            llm_provider: { type: string, enum: [ok, degraded, down] }
+            qdrant: { type: string, enum: [ok, degraded, down] }
+            redis: { type: string, enum: [ok, degraded, down] }
+            postgres: { type: string, enum: [ok, degraded, down] }
+
+    # ---------- Triage ----------
+    TriageRequest:
+      type: object
+      required: [ticket_id, content]
+      properties:
+        ticket_id:
+          type: string
+          format: uuid
+        content:
+          type: object
+          required: [text]
+          properties:
+            text: { type: string, maxLength: 50000 }
+            language_hint:
+              $ref: '#/components/schemas/LanguageCode'
+            channel:
+              $ref: '#/components/schemas/Channel'
+        customer_context:
+          type: object
+          description: Optional customer context (preferred language, recent products) to improve triage.
+          properties:
+            preferred_language: { $ref: '#/components/schemas/LanguageCode' }
+            home_state: { type: string }
+            recent_products:
+              type: array
+              items: { type: string }
+
+    TriageClassification:
+      type: object
+      required: [category, product, severity, sentiment]
+      properties:
+        category:
+          type: string
+          description: Primary grievance type used for queue queries (denorm of primary_intent). Kept for backward compat.
+          enum: &complaintIntentEnum
+            - upi_dispute
+            - atm_dispute
+            - card_dispute
+            - neft_imps_dispute
+            - account_query
+            - kyc_issue
+            - loan_grievance
+            - deposit_grievance
+            - fraud_suspected
+            - internet_banking_issue
+            - mobile_banking_issue
+            - branch_service
+            - fees_charges
+            - statement_request
+            - general_query
+            - other
+        primary_intent:
+          type: string
+          description: |
+            Multi-label canonical primary intent (Ops Spec §4). Same enum as `category`; the two MAY differ when the model labels under one intent but downstream routing prefers another.
+            Required from producers that implement multi-label triage.
+          enum: *complaintIntentEnum
+        secondary_intents:
+          type: array
+          description: |
+            Additional intents detected alongside `primary_intent` (Ops Spec §4 multi-label). Empty means single-intent.
+            Drives Dedup §3 rule 4–5 (touch + secondary_intents append OR child-ticket creation when categories differ).
+          uniqueItems: true
+          items:
+            type: string
+            enum: *complaintIntentEnum
+        resolution_class:
+          type: string
+          enum: [A, B, C]
+          description: |
+            Looked up from `complaint_categories` at triage time. A=auto-resolvable · B=auto-ack + ops action · C=always HITL.
+            See Ops Spec §5. Carried on the response so downstream routers do not need a DB round-trip.
+        sub_category:
+          type: string
+          nullable: true
+        product:
+          type: string
+          enum:
+            - upi
+            - atm
+            - debit_card
+            - credit_card
+            - savings_account
+            - current_account
+            - fixed_deposit
+            - recurring_deposit
+            - personal_loan
+            - home_loan
+            - education_loan
+            - auto_loan
+            - internet_banking
+            - mobile_banking
+            - demat
+            - insurance
+            - locker
+            - remittance
+            - not_applicable
+        severity:
+          $ref: '#/components/schemas/Severity'
+        sentiment:
+          type: string
+          enum: [angry, frustrated, anxious, neutral, polite, appreciative]
+        urgency_score:
+          type: number
+          minimum: 0
+          maximum: 1
+        key_issues:
+          type: array
+          items: { type: string }
+        entities:
+          type: object
+          properties:
+            amounts:
+              type: array
+              items: { $ref: '#/components/schemas/Money' }
+            transaction_refs:
+              type: array
+              items: { type: string }
+            dates_mentioned:
+              type: array
+              items: { type: string, format: date }
+            geo_mentions:
+              type: array
+              items: { type: string }
+
+    TriageResponse:
+      type: object
+      required: [triage_id, classification, rbi_reportable, confidence, detected_language, model_fingerprint]
+      properties:
+        triage_id:
+          type: string
+          format: uuid
+        classification:
+          $ref: '#/components/schemas/TriageClassification'
+        rbi_reportable:
+          type: boolean
+        rbi_reporting_reason:
+          type: string
+          nullable: true
+        root_cause_hypothesis:
+          type: string
+          nullable: true
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        rationale:
+          type: string
+          nullable: true
+        detected_language:
+          $ref: '#/components/schemas/LanguageCode'
+        tokens_used:
+          $ref: '#/components/schemas/TokenUsage'
+        model_fingerprint:
+          $ref: '#/components/schemas/ModelFingerprint'
+
+    # ---------- Embed ----------
+    EmbedRequest:
+      type: object
+      required: [inputs]
+      properties:
+        inputs:
+          type: array
+          description: Texts to embed. Order preserved in response.
+          minItems: 1
+          maxItems: 100
+          items:
+            type: string
+            maxLength: 8000
+        purpose:
+          type: string
+          description: Hint for cache namespacing (does not change vector).
+          enum: [dedup, rag_indexing, similar_ticket, generic]
+          default: generic
+
+    EmbedResponse:
+      type: object
+      required: [embeddings, dim, model_fingerprint]
+      properties:
+        embeddings:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
+        dim:
+          type: integer
+          description: Embedding dimensionality (BGE-M3 = 1024).
+        model_fingerprint:
+          $ref: '#/components/schemas/ModelFingerprint'
+
+    # ---------- RAG ----------
+    RagSearchRequest:
+      type: object
+      required: [query]
+      properties:
+        query:
+          type: string
+          maxLength: 4000
+        top_k:
+          type: integer
+          minimum: 1
+          maximum: 20
+          default: 5
+        sources:
+          type: array
+          description: Which corpora to search.
+          items:
+            type: string
+            enum: [rbi_circulars, internal_sops]
+          default: [rbi_circulars, internal_sops]
+        category_filter:
+          type: string
+          description: Limit retrieval to a triage category context.
+          nullable: true
+        min_relevance:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.3
+
+    RagHit:
+      type: object
+      required: [source_type, source_id, passage, relevance]
+      properties:
+        source_type:
+          type: string
+          enum: [rbi_circular, internal_sop]
+        source_id:
+          type: string
+          format: uuid
+        source_title:
+          type: string
+        source_reference:
+          type: string
+          description: Citable reference, e.g. "Master Direction on Digital Payment Security, Para 7.2".
+        passage:
+          type: string
+        passage_paragraph:
+          type: string
+          nullable: true
+        relevance:
+          type: number
+          minimum: 0
+          maximum: 1
+        chunk_id:
+          type: string
+          format: uuid
+
+    RagSearchResponse:
+      type: object
+      required: [hits, model_fingerprint]
+      properties:
+        hits:
+          type: array
+          items: { $ref: '#/components/schemas/RagHit' }
+        retrieval_strategy:
+          type: string
+          enum: [semantic, keyword, hybrid]
+          default: hybrid
+        model_fingerprint:
+          $ref: '#/components/schemas/ModelFingerprint'
+
+    # ---------- Draft ----------
+    DraftRequest:
+      type: object
+      required: [ticket_id, channel, target_language, context]
+      properties:
+        ticket_id:
+          type: string
+          format: uuid
+        channel:
+          $ref: '#/components/schemas/Channel'
+        target_language:
+          $ref: '#/components/schemas/LanguageCode'
+        tone:
+          type: string
+          enum: [empathetic, formal, concise, apologetic]
+          default: empathetic
+        context:
+          type: object
+          required: [triage, conversation]
+          properties:
+            triage:
+              $ref: '#/components/schemas/TriageClassification'
+            conversation:
+              type: array
+              description: Prior channel touches (chronological).
+              items:
+                type: object
+                required: [direction, channel, text, at]
+                properties:
+                  direction: { type: string, enum: [in, out] }
+                  channel: { $ref: '#/components/schemas/Channel' }
+                  text: { type: string }
+                  at: { type: string, format: date-time }
+            tool_findings:
+              type: object
+              description: Optional findings from prior tool calls (e.g., resolved txn status).
+              additionalProperties: true
+            rag_hits:
+              type: array
+              items: { $ref: '#/components/schemas/RagHit' }
+
+    DraftReplyBody:
+      type: object
+      required: [draft_id, body, language, confidence, citations, model_fingerprint]
+      properties:
+        draft_id:
+          type: string
+          format: uuid
+        body:
+          type: string
+        subject:
+          type: string
+          nullable: true
+          description: Required when channel=email.
+        language:
+          $ref: '#/components/schemas/LanguageCode'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+        citations:
+          type: array
+          items:
+            type: object
+            required: [passage, relevance]
+            properties:
+              circular_id: { type: string, format: uuid, nullable: true }
+              sop_id: { type: string, format: uuid, nullable: true }
+              source_reference: { type: string, nullable: true }
+              passage: { type: string }
+              passage_paragraph: { type: string, nullable: true }
+              relevance: { type: number, minimum: 0, maximum: 1 }
+        tokens_used:
+          $ref: '#/components/schemas/TokenUsage'
+        model_fingerprint:
+          $ref: '#/components/schemas/ModelFingerprint'
+
+    DraftResponse:
+      $ref: '#/components/schemas/DraftReplyBody'
+
+    # ---------- Agent ----------
+    AgentResolveRequest:
+      type: object
+      required: [ticket_id, channel, target_language]
+      properties:
+        ticket_id:
+          type: string
+          format: uuid
+        channel:
+          $ref: '#/components/schemas/Channel'
+        target_language:
+          $ref: '#/components/schemas/LanguageCode'
+        recipient:
+          type: object
+          properties:
+            phone: { type: string, nullable: true }
+            email: { type: string, format: email, nullable: true }
+            whatsapp_number: { type: string, nullable: true }
+            twitter_handle: { type: string, nullable: true }
+            rbi_cms_complaint_id: { type: string, nullable: true }
+        auto_send_threshold:
+          type: number
+          minimum: 0
+          maximum: 1
+          default: 0.85
+          description: |
+            Per-request override of the system auto-send score threshold (Ops Spec §6).
+            NOTE: regardless of this value, auto-send is hard-blocked when `resolution_class` is `C`, when the message contains a hard-block keyword (`fraud`, `Ombudsman`, `RBI`, `consumer court`, `legal notice`, `deceased`, `court`), or when the customer assurance tier is not `VERIFIED` for replies that echo PII. Raising the threshold can only make auto-send stricter — it cannot bypass these hard blocks.
+        max_tool_calls:
+          type: integer
+          minimum: 0
+          maximum: 20
+          default: 8
+        include_full_trace:
+          type: boolean
+          default: false
+          description: Include the LangGraph step trace in the response (audit-required tickets set true).
+
+    AgentStepEvent:
+      type: object
+      required: [step, kind, at]
+      properties:
+        step: { type: integer, minimum: 0 }
+        kind: { type: string, enum: [llm, tool_call, tool_result, decision, final] }
+        tool_name: { type: string, nullable: true }
+        input:
+          type: object
+          additionalProperties: true
+          nullable: true
+        output:
+          type: object
+          additionalProperties: true
+          nullable: true
+        latency_ms:
+          type: number
+          minimum: 0
+          nullable: true
+        at: { type: string, format: date-time }
+
+    AgentResolveResponse:
+      type: object
+      required: [draft, confidence, auto_send, auto_send_threshold_used, model_fingerprint]
+      properties:
+        draft:
+          $ref: '#/components/schemas/DraftReplyBody'
+        confidence:
+          type: number
+          minimum: 0
+          maximum: 1
+          description: Overall agent confidence (may differ from draft.confidence — agent factors in tool-call success).
+        auto_send:
+          type: boolean
+        auto_send_threshold_used:
+          type: number
+          minimum: 0
+          maximum: 1
+        agent_trace:
+          type: array
+          nullable: true
+          items: { $ref: '#/components/schemas/AgentStepEvent' }
+        tool_findings:
+          type: object
+          description: Structured outputs from tool calls (txn status, customer info, etc.).
+          additionalProperties: true
+        tokens_used:
+          $ref: '#/components/schemas/TokenUsage'
+        model_fingerprint:
+          $ref: '#/components/schemas/ModelFingerprint'

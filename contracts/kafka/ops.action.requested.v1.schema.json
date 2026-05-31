@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/ops.action.requested.v1",
+  "title": "ops.action.requested v1",
+  "description": "Emitted when a class-B triage decision requires a downstream banking action (chargeback, card-block, NEFT trace, …). The ops-actioner mock service consumes this and eventually publishes ops.action.completed.v1. See Ops Spec §5.",
+  "x-producers": ["ticket-svc", "ai-service"],
+  "x-consumers": ["ops-actioner", "audit"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "ops.action.requested" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["action_id", "ticket_id", "ticket_no", "kind", "requested_by"],
+          "properties": {
+            "action_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Matches ops_actions.id — caller pre-allocated."
+            },
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "ticket_no": { "type": "string", "description": "Human-readable SAM-... ticket no for logs." },
+            "customer_id": { "type": ["string", "null"], "format": "uuid" },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "chargeback",
+                "card_block",
+                "neft_trace",
+                "loan_review",
+                "deposit_review",
+                "tech_investigation",
+                "branch_followup"
+              ],
+              "description": "Action class. Maps from triage category via the resolver in ticket-svc."
+            },
+            "request_payload": {
+              "type": "object",
+              "description": "Free-form, kind-specific. Example for chargeback: {amount_paise, txn_ref}.",
+              "additionalProperties": true
+            },
+            "requested_by": {
+              "type": "string",
+              "enum": ["ai-service", "ticket-svc", "agent"],
+              "description": "Who initiated the request. For M2 always ticket-svc; agent-initiated requests land in later milestones."
+            },
+            "priority": {
+              "type": "string",
+              "enum": ["P0", "P1", "P2", "P3", "P4"],
+              "description": "Carried from triage severity so the actioner can prioritise its queue."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

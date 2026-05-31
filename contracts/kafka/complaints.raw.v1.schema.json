@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/complaints.raw.v1",
+  "title": "complaints.raw v1",
+  "description": "Canonical inbound complaint event. Produced by every channel adapter after normalizing channel-specific payload. NO identity resolution or dedup has happened yet.",
+  "x-producers": ["ingestion-whatsapp", "ingestion-email", "ingestion-rbi-cms", "ingestion-ivr", "ingestion-twitter", "ingestion-branch", "ingestion-letter"],
+  "x-consumers": ["identity-svc"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "complaints.raw" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["channel", "channel_message_id", "received_at", "sender", "content"],
+          "properties": {
+            "channel": {
+              "type": "string",
+              "description": "Inbound channel. New channels added by minor version bump.",
+              "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm"]
+            },
+            "channel_message_id": {
+              "type": "string",
+              "description": "External message ID from the channel (e.g., WhatsApp 'wamid', Gmail 'Message-Id'). Used for dedup against the channel's own retries.",
+              "minLength": 1
+            },
+            "received_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "When the channel received the message (may differ from envelope.occurred_at due to channel queue delay)."
+            },
+            "sender": {
+              "type": "object",
+              "description": "Identity claims from the channel. At least one identifier MUST be present.",
+              "properties": {
+                "phone": {
+                  "type": ["string", "null"],
+                  "pattern": "^\\+?[0-9]{10,15}$",
+                  "description": "E.164 format preferred; 10-digit Indian numbers accepted."
+                },
+                "email": {
+                  "type": ["string", "null"],
+                  "format": "email"
+                },
+                "vpa": {
+                  "type": ["string", "null"],
+                  "description": "UPI Virtual Payment Address (e.g., raj@okhdfcbank)."
+                },
+                "account_number": {
+                  "type": ["string", "null"],
+                  "description": "Bank account number, if customer included it."
+                },
+                "twitter_handle": {
+                  "type": ["string", "null"]
+                },
+                "branch_walk_in_id": {
+                  "type": ["string", "null"],
+                  "description": "Branch + queue token, for walk-in channel."
+                },
+                "raw_display_name": {
+                  "type": ["string", "null"],
+                  "description": "Channel-provided display name (e.g., WhatsApp profile name). Untrusted."
+                }
+              },
+              "anyOf": [
+                { "required": ["phone"] },
+                { "required": ["email"] },
+                { "required": ["vpa"] },
+                { "required": ["account_number"] },
+                { "required": ["twitter_handle"] },
+                { "required": ["branch_walk_in_id"] }
+              ],
+              "additionalProperties": false
+            },
+            "content": {
+              "type": "object",
+              "required": ["text"],
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "description": "Raw textual content (transcribed if voice, OCR'd if letter, body if email).",
+                  "maxLength": 50000
+                },
+                "language_hint": {
+                  "type": ["string", "null"],
+                  "description": "ISO 639-1 hint from channel (e.g., browser locale). NOT authoritative; AI service detects authoritative language.",
+                  "pattern": "^[a-z]{2}(-[A-Z]{2})?$"
+                },
+                "attachments": {
+                  "type": "array",
+                  "description": "MinIO references to attachments (screenshots, statements, voice recordings) accepted by the P1b policy gate. Items only appear after passing size + MIME-whitelist + clamd; rejected items are recorded in complaints_shadow.",
+                  "items": {
+                    "type": "object",
+                    "required": ["uri", "content_type"],
+                    "properties": {
+                      "uri":          { "type": "string", "format": "uri" },
+                      "content_type": { "type": "string" },
+                      "size_bytes":   { "type": "integer", "minimum": 0 },
+                      "sha256":       { "type": "string", "description": "Hex sha256 of the stored bytes. Idempotency anchor in MinIO.", "pattern": "^[0-9a-f]{64}$" },
+                      "filename":     { "type": "string", "description": "Original filename from the channel; sanitised before persistence (no path separators).", "maxLength": 255 }
+                    },
+                    "additionalProperties": false
+                  }
+                },
+                "subject": {
+                  "type": ["string", "null"],
+                  "description": "Email subject; null for other channels."
+                }
+              }
+            },
+            "raw_metadata": {
+              "type": "object",
+              "description": "Channel-specific bag (e.g., WhatsApp business_account_id, email headers, twilio call_sid). Opaque to consumers.",
+              "additionalProperties": true
+            },
+            "external_thread_id": {
+              "type": ["string", "null"],
+              "maxLength": 255,
+              "description": "Channel-native conversation handle (Ops Spec §3 Rule 2). WhatsApp: wa_id. Email: In-Reply-To Message-Id (or last token in References). RBI CMS: cms_complaint_id. Null when the channel offers no thread continuity."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,67 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/agent.completed.v1",
+  "title": "agent.completed v1",
+  "description": "Emitted by ai-service after each LangGraph agent run finishes (succeeded / failed / timeout). Drafting (M9) consumes this to compose the reply. Master Plan §5, §8.",
+  "x-producers": ["ai-service"],
+  "x-consumers": ["ai-service-drafter", "ticket-svc", "audit"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "agent.completed" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["agent_run_id", "ticket_id", "status", "started_at", "completed_at"],
+          "properties": {
+            "agent_run_id": { "type": "string", "format": "uuid" },
+            "ticket_id":   { "type": "string", "format": "uuid" },
+            "ticket_no":   { "type": "string" },
+            "status": {
+              "type": "string",
+              "enum": ["succeeded", "failed", "timeout"]
+            },
+            "started_at":   { "type": "string", "format": "date-time" },
+            "completed_at": { "type": "string", "format": "date-time" },
+            "tool_calls": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Total tool invocations during the run."
+            },
+            "tokens_input":  { "type": "integer", "minimum": 0 },
+            "tokens_output": { "type": "integer", "minimum": 0 },
+            "confidence": {
+              "type": ["number", "null"],
+              "minimum": 0,
+              "maximum": 1
+            },
+            "findings": {
+              "type": "object",
+              "description": "Structured outputs of the run (summary, next_steps, promised_actions). Schema is intentionally permissive; the drafter validates required keys at consume time.",
+              "additionalProperties": true
+            },
+            "rationale": { "type": ["string", "null"] },
+            "error": { "type": ["string", "null"], "description": "Set when status != succeeded." },
+            "model_fingerprint": {
+              "type": "object",
+              "properties": {
+                "provider":       { "type": "string" },
+                "model_name":     { "type": "string" },
+                "model_version":  { "type": "string" },
+                "prompt_version": { "type": "string" }
+              },
+              "required": ["provider", "model_name", "model_version", "prompt_version"]
+            },
+            "triggered_by": {
+              "type": "string",
+              "enum": ["kafka", "manual", "api"]
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/_common.v1",
+  "title": "Common Event Envelope",
+  "description": "Every Kafka event in SAMADHAN wraps its payload in this envelope. Producers MUST emit all required fields. Consumers MUST tolerate unknown fields (forward compatibility).",
+  "type": "object",
+  "required": [
+    "event_id",
+    "event_type",
+    "schema_version",
+    "occurred_at",
+    "produced_at",
+    "produced_by",
+    "trace_id",
+    "correlation_id",
+    "tenant_id",
+    "payload"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Globally unique event identifier (UUID v4). Used for idempotent consumption."
+    },
+    "event_type": {
+      "type": "string",
+      "description": "Topic name without version suffix, e.g. 'complaints.raw'. Useful for fan-out consumers reading multiple topics.",
+      "pattern": "^[a-z]+(\\.[a-z_]+)+$"
+    },
+    "schema_version": {
+      "type": "string",
+      "description": "Semver of the payload schema, e.g. '1.0', '1.1', '2.0'. Consumers may switch logic based on this.",
+      "pattern": "^[0-9]+\\.[0-9]+$"
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp of when the business event occurred (NOT when the message was produced)."
+    },
+    "produced_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp of when this message was enqueued."
+    },
+    "produced_by": {
+      "type": "string",
+      "description": "Service name that produced this event, e.g. 'ingestion-whatsapp', 'triage-svc'.",
+      "minLength": 1
+    },
+    "trace_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Distributed trace ID. Propagates across all services touched by one logical request."
+    },
+    "correlation_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Groups related events. Typically the ticket_id once known; before that, the customer's incoming session ID."
+    },
+    "causation_id": {
+      "type": ["string", "null"],
+      "format": "uuid",
+      "description": "event_id of the event that caused this one. Enables event-causation graphs for debugging."
+    },
+    "tenant_id": {
+      "type": "string",
+      "description": "Tenant identifier. Defaults to 'ubi'. Reserved for multi-tenant deployments.",
+      "default": "ubi",
+      "minLength": 1
+    },
+    "payload": {
+      "type": "object",
+      "description": "Event-specific data. Defined by the referencing schema.",
+      "additionalProperties": true
+    },
+    "metadata": {
+      "type": "object",
+      "description": "Optional forward-compatible extension block. Consumers MUST ignore unknown keys.",
+      "additionalProperties": true
+    }
+  },
+  "additionalProperties": false
+}

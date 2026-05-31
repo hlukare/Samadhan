@@ -1,0 +1,193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/complaints.triaged.v1",
+  "title": "complaints.triaged v1",
+  "description": "Emitted by the AI triage service after classification. Includes category, severity, sentiment, language, RBI-reportability, and an opaque model fingerprint for reproducibility.",
+  "x-producers": ["ai-service"],
+  "x-consumers": ["ticket-svc", "routing-engine", "analytics", "cluster-detector"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "complaints.triaged" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "triage_id", "classification", "rbi_reportable", "confidence", "detected_language", "model_fingerprint"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "triage_id": { "type": "string", "format": "uuid" },
+            "classification": {
+              "type": "object",
+              "required": ["category", "product", "severity", "sentiment"],
+              "properties": {
+                "category": {
+                  "type": "string",
+                  "description": "Primary grievance type used for queue queries (denorm of primary_intent). Kept for backward compat.",
+                  "enum": [
+                    "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                    "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                    "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                    "branch_service", "fees_charges", "statement_request",
+                    "general_query", "other"
+                  ]
+                },
+                "primary_intent": {
+                  "type": "string",
+                  "description": "Multi-label canonical primary intent. Same enum as category; the two MAY differ when the model labels the message under one intent but downstream routing prefers another. Required from producers that implement Ops Spec §4 multi-label triage.",
+                  "enum": [
+                    "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                    "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                    "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                    "branch_service", "fees_charges", "statement_request",
+                    "general_query", "other"
+                  ]
+                },
+                "secondary_intents": {
+                  "type": "array",
+                  "description": "Additional intents detected alongside primary_intent (Ops Spec §4 multi-label). Empty array means single-intent. Used by Dedup §3 rule 4–5 and child-ticket creation.",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                      "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                      "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                      "branch_service", "fees_charges", "statement_request",
+                      "general_query", "other"
+                    ]
+                  },
+                  "uniqueItems": true
+                },
+                "resolution_class": {
+                  "type": "string",
+                  "enum": ["A", "B", "C"],
+                  "description": "Looked up from complaint_categories at triage time. A=auto-resolvable · B=auto-ack + ops action · C=always HITL. See Ops Spec §5. Carried on the event so downstream routers do not need a DB round-trip."
+                },
+                "sub_category": {
+                  "type": ["string", "null"],
+                  "description": "Free-form sub-classification, e.g. 'qr_payment_failure', 'cash_not_dispensed'."
+                },
+                "product": {
+                  "type": "string",
+                  "enum": [
+                    "upi", "atm", "debit_card", "credit_card", "savings_account",
+                    "current_account", "fixed_deposit", "recurring_deposit",
+                    "personal_loan", "home_loan", "education_loan", "auto_loan",
+                    "internet_banking", "mobile_banking", "demat", "insurance",
+                    "locker", "remittance", "not_applicable"
+                  ]
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": ["P0", "P1", "P2", "P3", "P4"],
+                  "description": "P0=critical financial loss / fraud / regulatory; P1=high; P2=normal; P3=low; P4=informational."
+                },
+                "sentiment": {
+                  "type": "string",
+                  "enum": ["angry", "frustrated", "anxious", "neutral", "polite", "appreciative"]
+                },
+                "urgency_score": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1,
+                  "description": "Combined sentiment + severity + financial-impact signal."
+                },
+                "key_issues": {
+                  "type": "array",
+                  "description": "Bullet-extracted issues for agent context.",
+                  "items": { "type": "string" }
+                },
+                "entities": {
+                  "type": "object",
+                  "description": "Extracted entities from the complaint text.",
+                  "properties": {
+                    "amounts": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "value_paise": { "type": "integer" },
+                          "currency": { "type": "string", "default": "INR" },
+                          "raw_text": { "type": "string" }
+                        }
+                      }
+                    },
+                    "transaction_refs": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "RRN, UTR, transaction IDs found in text."
+                    },
+                    "dates_mentioned": {
+                      "type": "array",
+                      "items": { "type": "string", "format": "date" }
+                    },
+                    "geo_mentions": {
+                      "type": "array",
+                      "items": { "type": "string" },
+                      "description": "Place names found in text."
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            },
+            "rbi_reportable": {
+              "type": "boolean",
+              "description": "True if this complaint qualifies for RBI Integrated Ombudsman Scheme reporting."
+            },
+            "rbi_reporting_reason": {
+              "type": ["string", "null"],
+              "description": "Why rbi_reportable=true. Used for compliance audit."
+            },
+            "root_cause_hypothesis": {
+              "type": ["string", "null"],
+              "description": "AI's best guess at root cause. Useful for cluster-detector correlation."
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Triage classifier's self-reported confidence. Drives auto-route vs HITL decisions."
+            },
+            "rationale": {
+              "type": ["string", "null"],
+              "description": "Short natural-language explanation of why this category. Surfaced in 'Why this category?' UI panel."
+            },
+            "detected_language": {
+              "type": "string",
+              "description": "ISO 639-1 with optional region (e.g., 'hi', 'hi-IN', 'en-IN'). May be 'mul' for code-switched (Hinglish).",
+              "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$"
+            },
+            "model_fingerprint": {
+              "type": "object",
+              "required": ["model_name", "model_version", "prompt_version"],
+              "properties": {
+                "model_name": { "type": "string", "description": "e.g., 'llama-3.3-70b-versatile' or 'sarvam-1-8b'." },
+                "model_version": { "type": "string" },
+                "prompt_version": { "type": "string", "description": "Internal prompt template version, e.g., 'triage.v1.2'." },
+                "provider": { "type": "string", "enum": ["groq", "anthropic", "openai", "ollama-local", "vllm-local"] }
+              }
+            },
+            "merge_decision": {
+              "type": ["object", "null"],
+              "description": "Optional dedup outcome computed by ai-service against Qdrant (Ops Spec §3 rules 3–5). Absent / null when no candidate within cosine threshold.",
+              "required": ["action"],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": ["none", "merge_into", "child_of", "reopen", "related"],
+                  "description": "none = create new (rule 6) · merge_into = absorb into parent (rule 3, cosine≥0.85) · child_of = link as child (rule 4–5, cosine 0.55-0.85) · reopen = customer re-contacted on a resolved/closed ticket within 30d (Ops Spec §10) · related = re-contact after 30d, new ticket linked via related_ticket_id"
+                },
+                "parent_ticket_id": { "type": ["string", "null"], "format": "uuid" },
+                "cosine_score": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+                "rationale": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

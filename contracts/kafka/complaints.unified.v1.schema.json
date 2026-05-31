@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/complaints.unified.v1",
+  "title": "complaints.unified v1",
+  "description": "Emitted by dedup-svc after the merge-or-create decision. Carries the ticket_id (new or existing) and the channel_touch_id (always new — every inbound message creates a touch).",
+  "x-producers": ["dedup-svc"],
+  "x-consumers": ["ai-service", "ticket-svc", "analytics"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "complaints.unified" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "ticket_no", "customer_id", "channel_touch_id", "channel", "is_new_ticket", "content_text", "received_at"],
+          "properties": {
+            "ticket_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Canonical ticket. Either freshly created (is_new_ticket=true) or an existing one this message was merged into."
+            },
+            "ticket_no": {
+              "type": "string",
+              "description": "Human-readable ticket identifier, e.g. 'SAM-2026-001234'.",
+              "pattern": "^SAM-[0-9]{4}-[0-9]{6,}$"
+            },
+            "customer_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "channel_touch_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Always a new UUID. One row in channel_touches per inbound message, regardless of merge."
+            },
+            "is_new_ticket": {
+              "type": "boolean"
+            },
+            "merged_with_existing_via": {
+              "type": ["string", "null"],
+              "description": "If merged: how. 'semantic_match' (vector cosine), 'channel_thread' (same email thread or WhatsApp conversation), 'manual'.",
+              "enum": ["semantic_match", "channel_thread", "manual", null]
+            },
+            "merge_similarity_score": {
+              "type": ["number", "null"],
+              "description": "Cosine similarity if merged via semantic_match.",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "channel": {
+              "type": "string",
+              "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm"]
+            },
+            "content_text": {
+              "type": "string",
+              "maxLength": 50000
+            },
+            "received_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "language_hint": {
+              "type": ["string", "null"],
+              "pattern": "^[a-z]{2}(-[A-Z]{2})?$"
+            },
+            "attachments": {
+              "type": "array",
+              "description": "Echoed from complaints.identified after the P1b policy gate. Same item shape as complaints.raw.payload.content.attachments. Persisted to channel_touches.attachments by ticket-svc.",
+              "items": {
+                "type": "object",
+                "required": ["uri", "content_type"],
+                "properties": {
+                  "uri":          { "type": "string", "format": "uri" },
+                  "content_type": { "type": "string" },
+                  "size_bytes":   { "type": "integer", "minimum": 0 },
+                  "sha256":       { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "filename":     { "type": "string", "maxLength": 255 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "external_thread_id": {
+              "type": ["string", "null"],
+              "maxLength": 255,
+              "description": "Channel-native conversation handle (Ops Spec §3 Rule 2). Echoed from complaints.identified so triage can run Rule 2 without re-reading the ticket row."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

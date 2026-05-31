@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/ops.action.completed.v1",
+  "title": "ops.action.completed v1",
+  "description": "Emitted by the ops-actioner when a previously-requested class-B action finishes (either completed or failed). ticket-svc consumes this to close the ops_actions row. See Ops Spec §5.",
+  "x-producers": ["ops-actioner"],
+  "x-consumers": ["ticket-svc", "audit", "notification-dispatcher"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "ops.action.completed" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["action_id", "ticket_id", "kind", "outcome", "processed_by"],
+          "properties": {
+            "action_id": { "type": "string", "format": "uuid" },
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "ticket_no": { "type": "string" },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "chargeback",
+                "card_block",
+                "neft_trace",
+                "loan_review",
+                "deposit_review",
+                "tech_investigation",
+                "branch_followup"
+              ]
+            },
+            "outcome": {
+              "type": "string",
+              "enum": ["completed", "failed", "cancelled"],
+              "description": "Terminal outcome. Maps directly to ops_actions.status."
+            },
+            "result_payload": {
+              "type": "object",
+              "description": "Free-form, kind-specific. Example for chargeback: {reference_no, refund_eta}.",
+              "additionalProperties": true
+            },
+            "failed_reason": {
+              "type": ["string", "null"],
+              "description": "Required when outcome=failed."
+            },
+            "processed_by": {
+              "type": "string",
+              "description": "Identifier of the actioner that closed this — e.g. 'ops-actioner-mock', or in prod the real downstream system."
+            },
+            "duration_ms": {
+              "type": ["integer", "null"],
+              "minimum": 0,
+              "description": "How long the action took from requested → completed."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

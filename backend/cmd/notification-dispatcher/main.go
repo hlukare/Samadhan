@@ -1,0 +1,174 @@
+// notification-dispatcher: the only writer of outbound_messages and the
+// only producer of replies.sent.v1.
+//
+// Two entry points, one core path:
+//
+//   - Kafka consumer on replies.ready.v1  (auto_send=true messages only)
+//   - HTTP POST /v1/internal/dispatch     (HITL sends, called by gateway)
+//
+// Both funnel through dispatch.Service.Dispatch, which is idempotent on
+// the (ticket_id, draft_id, channel) triple. See backend/internal/dispatch
+// for the design rationale.
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/rs/zerolog"
+
+	"samadhan/backend/internal/db"
+	"samadhan/backend/internal/dispatch"
+	"samadhan/backend/internal/dispatch/channels"
+	"samadhan/backend/internal/httpx"
+	"samadhan/backend/internal/kafka"
+	"samadhan/backend/internal/log"
+)
+
+const (
+	listenAddr      = ":8080"
+	shutdownTimeout = 30 * time.Second
+	readHeaderLimit = 5 * time.Second
+)
+
+func main() {
+	ctx, cancel := signal.NotifyContext(context.Background(),
+		syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	logger := log.New("notification-dispatcher")
+
+	pool, err := db.NewPool(ctx)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("postgres pool")
+	}
+	defer pool.Close()
+
+	kcfg, err := kafka.FromEnv()
+	if err != nil {
+		logger.Fatal().Err(err).Msg("kafka config")
+	}
+	producer := kafka.NewProducer(kcfg)
+	defer func() {
+		if err := producer.Close(); err != nil {
+			logger.Error().Err(err).Msg("kafka producer close")
+		}
+	}()
+
+	registry, err := buildChannelRegistry(logger)
+	if err != nil {
+		logger.Fatal().Err(err).Msg("channel registry")
+	}
+	logger.Info().Strs("channels", registry.Names()).Msg("channel adapters registered")
+
+	svc := dispatch.NewService(pool, producer, registry)
+
+	// ---- HTTP (HITL entry point) -----------------------------------------
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"status":   "ok",
+			"channels": registry.Names(),
+		})
+	})
+	mux.HandleFunc("POST /v1/internal/dispatch", dispatch.NewHTTPHandler(svc))
+	handler := httpx.RequestID(httpx.Recovery(httpx.AccessLog(logger)(mux)))
+
+	srv := &http.Server{
+		Addr:              listenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeaderLimit,
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		logger.Info().Str("addr", srv.Addr).Msg("http listening")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error().Err(err).Msg("http server stopped unexpectedly")
+			cancel()
+		}
+	})
+
+	// ---- Kafka consumer (auto-send entry point) --------------------------
+	consumer := dispatch.NewConsumer(svc, kcfg.Brokers)
+	defer func() {
+		if err := consumer.Close(); err != nil {
+			logger.Error().Err(err).Msg("kafka consumer close")
+		}
+	}()
+
+	wg.Go(func() {
+		logger.Info().Msg("consuming replies.ready.v1")
+		if err := consumer.Run(log.WithLogger(ctx, logger)); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error().Err(err).Msg("consumer stopped unexpectedly")
+			cancel()
+		}
+	})
+
+	<-ctx.Done()
+	logger.Info().Msg("shutdown signal received")
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		logger.Error().Err(err).Msg("graceful http shutdown failed")
+	}
+	wg.Wait()
+	logger.Info().Msg("bye")
+}
+
+// buildChannelRegistry wires the production-relevant adapters. Email goes
+// through SMTP (Mailpit in dev). RBI CMS is a stub. WhatsApp is real when
+// WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID are set (Graph API),
+// otherwise it falls back to the stub so the stack still runs offline.
+func buildChannelRegistry(logger zerolog.Logger) (*channels.Registry, error) {
+	reg := channels.NewRegistry()
+	reg.Register("whatsapp", buildWhatsAppAdapter(logger))
+	reg.Register("rbi_cms", channels.NewRBICMS())
+
+	emailAddr := strings.TrimSpace(os.Getenv("SMTP_ADDR"))
+	if emailAddr == "" {
+		emailAddr = "mailpit:1025"
+	}
+	emailFrom := strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	email, err := channels.NewEmail(channels.EmailConfig{
+		Addr: emailAddr,
+		From: emailFrom,
+	})
+	if err != nil {
+		return nil, err
+	}
+	reg.Register("email", email)
+	logger.Info().Str("smtp_addr", emailAddr).Msg("email adapter ready")
+	return reg, nil
+}
+
+// buildWhatsAppAdapter returns the real Cloud API adapter when credentials
+// are present, else the stub. Selection is logged so it's obvious at
+// startup whether outbound WhatsApp will hit Meta or fake a wamid.
+func buildWhatsAppAdapter(logger zerolog.Logger) channels.Channel {
+	token := strings.TrimSpace(os.Getenv("WHATSAPP_ACCESS_TOKEN"))
+	phoneID := strings.TrimSpace(os.Getenv("WHATSAPP_PHONE_NUMBER_ID"))
+	if token == "" || phoneID == "" {
+		logger.Info().Msg("whatsapp adapter: stub (set WHATSAPP_ACCESS_TOKEN + WHATSAPP_PHONE_NUMBER_ID for real Cloud API)")
+		return channels.NewWhatsApp()
+	}
+	cloud, err := channels.NewWhatsAppCloud(channels.WhatsAppCloudConfig{
+		AccessToken:   token,
+		PhoneNumberID: phoneID,
+		GraphVersion:  strings.TrimSpace(os.Getenv("WHATSAPP_GRAPH_VERSION")),
+	})
+	if err != nil {
+		logger.Warn().Err(err).Msg("whatsapp cloud init failed; falling back to stub")
+		return channels.NewWhatsApp()
+	}
+	logger.Info().Str("phone_number_id", phoneID).Msg("whatsapp adapter: real Cloud API")
+	return cloud
+}

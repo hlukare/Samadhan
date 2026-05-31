@@ -1,0 +1,93 @@
+# ============================================================
+# SAMADHAN — .gitignore
+# Note: generated code (events.gen.go, events.py from codegen,
+# api.d.ts, sqlc.gen/) IS committed by design — see codegen rules.
+# ============================================================
+
+# ---------- Secrets ----------
+.env
+.env.local
+.env.*.local
+!.env.example
+*.pem
+*.key
+!**/testdata/**/*.pem
+!**/testdata/**/*.key
+
+# ---------- Go ----------
+bin/
+vendor/
+*.test
+*.out
+coverage.txt
+coverage.html
+# Stray binaries from `go build ./cmd/<svc>/` when run inside `backend/`.
+/backend/gateway
+/backend/ingestion-whatsapp
+/backend/ingestion-email
+/backend/ingestion-branch
+/backend/ingestion-twitter
+/backend/ingestion-rbi-cms
+/backend/identity-svc
+/backend/ticket-svc
+/backend/ops-actioner
+/backend/cluster-detector
+/backend/notification-dispatcher
+/backend/redaction-job
+/backend/scheduler
+/backend/mock-rbi-cms
+
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+htmlcov/
+.coverage
+.coverage.*
+
+# ---------- Node / Next.js ----------
+node_modules/
+.next/
+.turbo/
+out/
+*.tsbuildinfo
+.npm/
+.yarn/
+.pnp.*
+
+# ---------- Docker / Local state ----------
+data/
+.docker/
+docker-compose.override.yml
+
+# ---------- Editor / OS ----------
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---------- Logs ----------
+*.log
+logs/
+
+# ---------- Local scratch ----------
+tmp/
+scratch/
+.scratch/
+
+# ---------- Local AI workspaces ----------
+.claude/local/
+.superpowers/

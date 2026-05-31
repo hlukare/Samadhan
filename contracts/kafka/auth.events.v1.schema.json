@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/auth.events.v1",
+  "title": "auth.events v1",
+  "description": "Authentication / authorization events. Strictly separated from audit.events for compliance (auth log retention may differ from operational log retention).",
+  "x-producers": ["api-gateway", "dex-connector"],
+  "x-consumers": ["audit-svc", "analytics", "security-anomaly-future"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "auth.events" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["auth_event_type", "success", "ip", "user_agent"],
+          "properties": {
+            "auth_event_type": {
+              "type": "string",
+              "enum": [
+                "login_attempt", "login_success", "login_failed",
+                "mfa_challenge_issued", "mfa_success", "mfa_failed",
+                "logout", "token_refresh", "token_revoked",
+                "password_reset_requested", "password_changed",
+                "session_expired", "rate_limit_triggered",
+                "permission_denied", "privilege_escalation_attempt"
+              ]
+            },
+            "user_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Null when login_failed for unknown username."
+            },
+            "username_attempted": {
+              "type": ["string", "null"],
+              "description": "Set on failed login attempts (do NOT log password)."
+            },
+            "session_id": {
+              "type": ["string", "null"],
+              "format": "uuid"
+            },
+            "jti": {
+              "type": ["string", "null"],
+              "description": "JWT ID — useful for revocation correlation. NEVER include the full token."
+            },
+            "success": { "type": "boolean" },
+            "failure_reason": {
+              "type": ["string", "null"],
+              "enum": [
+                "invalid_credentials", "user_disabled", "mfa_required", "mfa_invalid",
+                "token_expired", "token_invalid", "token_revoked",
+                "rate_limited", "ip_blocked", "insufficient_permissions",
+                null
+              ]
+            },
+            "ip": { "type": "string", "description": "Client IP. v4 or v6." },
+            "user_agent": { "type": "string", "maxLength": 1000 },
+            "mfa_method": {
+              "type": ["string", "null"],
+              "enum": ["totp", "sms", "email", "webauthn", null]
+            },
+            "permission_attempted": {
+              "type": ["string", "null"],
+              "description": "Set for permission_denied / privilege_escalation_attempt events."
+            },
+            "resource": {
+              "type": ["string", "null"],
+              "description": "URL or resource identifier the user attempted to access."
+            },
+            "geo": {
+              "type": ["object", "null"],
+              "description": "Optional geolocation from IP (for anomaly detection).",
+              "properties": {
+                "country": { "type": "string" },
+                "city": { "type": "string" }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

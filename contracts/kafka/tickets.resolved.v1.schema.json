@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/tickets.resolved.v1",
+  "title": "tickets.resolved v1",
+  "description": "Terminal lifecycle event for a ticket. Closed = customer-confirmed; Resolved = bank-confirmed but awaiting customer confirmation. PS4 (Churn Prediction) is a future consumer.",
+  "x-producers": ["ticket-svc"],
+  "x-consumers": ["analytics", "sla-engine", "audit-svc", "ps4-churn-future"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "tickets.resolved" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["ticket_id", "customer_id", "resolved_by", "resolution_status", "resolution_category", "opened_at", "resolved_at"],
+          "properties": {
+            "ticket_id": { "type": "string", "format": "uuid" },
+            "customer_id": { "type": "string", "format": "uuid" },
+            "resolved_by": {
+              "type": "string",
+              "description": "user_id (UUID) OR 'ai' for fully-automated resolution OR 'system' for auto-close after timeout."
+            },
+            "resolution_status": {
+              "type": "string",
+              "enum": ["resolved", "closed", "withdrawn", "rejected", "cannot_reproduce"]
+            },
+            "resolution_category": {
+              "type": "string",
+              "description": "What kind of resolution. Documented values; extensible.",
+              "enum": [
+                "refund_initiated", "reversal_initiated", "chargeback_raised",
+                "information_provided", "issue_fixed_backend", "incident_root_cause",
+                "duplicate_of_another", "no_action_required", "escalated_to_legal",
+                "regulator_referral", "other"
+              ]
+            },
+            "resolution_summary": {
+              "type": "string",
+              "maxLength": 5000,
+              "description": "Free-form narrative for audit and analytics."
+            },
+            "resolution_time_minutes": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "opened_at to resolved_at, business-minutes basis configurable per SLA policy."
+            },
+            "customer_notified": { "type": "boolean" },
+            "rbi_reporting_required": { "type": "boolean" },
+            "rbi_annexure_a_generated": { "type": "boolean" },
+            "opened_at": { "type": "string", "format": "date-time" },
+            "resolved_at": { "type": "string", "format": "date-time" },
+            "category": {
+              "type": "string",
+              "description": "Echo of original triage category for downstream convenience."
+            },
+            "product": { "type": "string" },
+            "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3", "P4"] },
+            "channels_involved": {
+              "type": "array",
+              "description": "All channels that touched this ticket (for cross-channel analytics).",
+              "items": {
+                "type": "string",
+                "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm"]
+              },
+              "minItems": 1
+            },
+            "incident_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Set if this ticket was a child of an incident cluster."
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

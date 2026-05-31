@@ -1,0 +1,32 @@
+# golangci-lint config — strict but practical.
+# Tightened over time; do not loosen without a paired comment explaining why.
+
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    - errcheck      # unchecked errors
+    - govet         # vet
+    - ineffassign   # ineffectual assignments
+    - staticcheck   # the standard quality bar
+    - unused        # dead code
+    - misspell      # typos
+    - gosec         # security
+    - bodyclose     # http body close
+    - errorlint     # errors.Is / %w
+    - revive        # style
+    - gocritic      # extra correctness checks
+
+  settings:
+    gosec:
+      excludes:
+        - G104  # noisy on intentional ignored returns; we rely on errcheck
+
+issues:
+  max-same-issues: 0
+  max-issues-per-linter: 0

@@ -1,0 +1,59 @@
+# Dex OIDC provider — DEVELOPMENT CONFIG ONLY
+# In production, this is replaced by UBI's enterprise AD / Entra ID.
+# Static passwords and clients below are for local dev / demo only.
+#
+# All static users below have the password: samadhan
+# (bcrypt cost 10 — generated via: htpasswd -bnBC 10 "" samadhan)
+
+issuer: http://dex:5556/dex
+
+storage:
+  type: sqlite3
+  config:
+    file: /tmp/dex.db
+
+web:
+  http: 0.0.0.0:5556
+
+# OIDC client for the Next.js dashboard
+staticClients:
+  - id: samadhan-dashboard
+    redirectURIs:
+      - "http://localhost:3000/api/auth/callback/dex"
+    name: "SAMADHAN Dashboard"
+    secret: samadhan-dashboard-secret-change-in-prod
+
+# Static dev users. Password for all: "samadhan"
+# To regenerate hash:
+#   htpasswd -bnBC 10 "" samadhan | tr -d ':\n'
+enablePasswordDB: true
+staticPasswords:
+  - email: "agent@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "agent"
+    userID: "00000000-0000-0000-0000-000000000001"
+
+  - email: "supervisor@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "supervisor"
+    userID: "00000000-0000-0000-0000-000000000002"
+
+  - email: "compliance@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "compliance"
+    userID: "00000000-0000-0000-0000-000000000003"
+
+  - email: "admin@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "admin"
+    userID: "00000000-0000-0000-0000-000000000004"
+
+oauth2:
+  skipApprovalScreen: true
+  # Dev-only: enable the password grant flow against staticPasswords so
+  # smoke tests can fetch a JWT non-interactively (curl). Removed in prod
+  # where Dex is replaced by UBI AD / Entra ID.
+  passwordConnector: local
+
+# Connectors (LDAP, GitHub, etc.) intentionally omitted for dev.
+# Production wires these to UBI AD / Entra ID.

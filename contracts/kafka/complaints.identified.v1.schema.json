@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/complaints.identified.v1",
+  "title": "complaints.identified v1",
+  "description": "Emitted by identity-svc after resolving the sender to a customer_id (real or stub). Downstream dedup uses customer_id to scope similarity search.",
+  "x-producers": ["identity-svc"],
+  "x-consumers": ["dedup-svc"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "complaints.identified" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["raw_event_id", "customer_id", "is_stub", "matched_via"],
+          "properties": {
+            "raw_event_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "event_id of the upstream complaints.raw event."
+            },
+            "customer_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Resolved customer. Always present (stub created if no match)."
+            },
+            "is_new_customer": {
+              "type": "boolean",
+              "description": "True if a customer (real OR stub) row was created during this resolution."
+            },
+            "is_stub": {
+              "type": "boolean",
+              "description": "True if customer_id points to a stub record (no CIF yet). Stubs are merged into real customers when CIF later resolves."
+            },
+            "matched_via": {
+              "type": "array",
+              "description": "Identifier types used for the match.",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "enum": ["phone", "email", "vpa", "account_number", "twitter_handle", "branch_walk_in_id", "stub_created"]
+              }
+            },
+            "match_confidence": {
+              "type": "number",
+              "description": "0..1 confidence of the identity resolution. 1.0 = exact match; lower for fuzzy.",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "raw_sender": {
+              "type": "object",
+              "description": "Echo of the raw event's sender claims (for downstream auditing). Same shape as complaints.raw.payload.sender.",
+              "additionalProperties": true
+            },
+            "raw_content_text": {
+              "type": "string",
+              "description": "Echo of the raw textual content (avoids downstream needing to re-fetch the raw event).",
+              "maxLength": 50000
+            },
+            "channel": {
+              "type": "string",
+              "description": "Echo of the channel for convenience.",
+              "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm"]
+            },
+            "raw_metadata": {
+              "type": "object",
+              "description": "Forwarded channel-specific bag from complaints.raw (Ops Spec §3 Rule 2 + M12 RBI CMS).",
+              "additionalProperties": true
+            },
+            "external_thread_id": {
+              "type": ["string", "null"],
+              "maxLength": 255,
+              "description": "Channel-native conversation handle (Ops Spec §3 Rule 2). Echoed from complaints.raw."
+            },
+            "attachments": {
+              "type": "array",
+              "description": "Echoed from complaints.raw after the P1b policy gate. Same item shape as complaints.raw.payload.content.attachments.",
+              "items": {
+                "type": "object",
+                "required": ["uri", "content_type"],
+                "properties": {
+                  "uri":          { "type": "string", "format": "uri" },
+                  "content_type": { "type": "string" },
+                  "size_bytes":   { "type": "integer", "minimum": 0 },
+                  "sha256":       { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "filename":     { "type": "string", "maxLength": 255 }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}
