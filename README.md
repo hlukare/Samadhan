@@ -7,9 +7,9 @@ This project addresses **PS5: Unified Customer Complaint Communication Dashboard
 ## Live Demo
 
 🔗 **Live Demo:** None 
-*(Run locally using instructions below)*
+*(Please run locally using instructions below, Cloud deployment is under process)*
 
-🎥 **Demo Video:** [Insert YouTube Link Here]
+🎥 **Demo Video:** https://www.youtube.com/watch?v=HwM3zkLaw6g
 
 ## Tech Stack
 
