@@ -15,11 +15,21 @@ import (
 // production should retry with backoff then route to a DLQ topic.
 type HandlerFunc func(ctx context.Context, value []byte) error
 
+// StartFromLatest, as ConsumerConfig.StartOffset, makes a NEW consumer group
+// (no committed offset yet) begin at the next produced message instead of
+// replaying the topic. Use it for side-effect consumers (e.g. send-on-event)
+// that must not act on historical messages on first deploy.
+const StartFromLatest int64 = kafka.LastOffset
+
 // ConsumerConfig collects the knobs callers need.
 type ConsumerConfig struct {
 	Brokers []string
 	GroupID string
 	Topic   string
+	// StartOffset: 0 (default) replays from the earliest message for a new
+	// group; set StartFromLatest to consume only messages produced after the
+	// group joins. Ignored once the group has a committed offset.
+	StartOffset int64
 }
 
 // Consumer wraps kafka-go's Reader with our handler contract.
@@ -36,6 +46,7 @@ func NewConsumer(cfg ConsumerConfig, h HandlerFunc) *Consumer {
 			Brokers:        cfg.Brokers,
 			GroupID:        cfg.GroupID,
 			Topic:          cfg.Topic,
+			StartOffset:    cfg.StartOffset, // 0 → kafka-go FirstOffset (earliest)
 			MinBytes:       1,
 			MaxBytes:       10 << 20,
 			CommitInterval: 0, // commit explicitly per message

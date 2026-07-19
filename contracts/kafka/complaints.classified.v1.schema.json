@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/complaints.classified.v1",
+  "title": "complaints.classified v1",
+  "description": "Emitted by ai-service BEFORE a ticket exists (pipeline reorder, Ops Spec §3/§4). Carries the full triage classification plus the dedup/identity decision (merge_decision) so ticket-svc can materialise the right ticket in one step — create a new ticket, append to / reopen an existing one — with no transient row. Replaces the old 'create ticket, then classify, then merge' ordering.",
+  "x-producers": ["ai-service"],
+  "x-consumers": ["ticket-svc"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "complaints.classified" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["raw_event_id", "customer_id", "channel", "classification", "rbi_reportable", "confidence", "detected_language", "model_fingerprint"],
+          "properties": {
+            "raw_event_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "event_id of the upstream complaints.raw event (provenance chain to the original message)."
+            },
+            "customer_id": {
+              "type": "string",
+              "format": "uuid",
+              "description": "Resolved customer (real or stub), echoed from complaints.identified."
+            },
+            "channel": {
+              "type": "string",
+              "description": "Echo of the channel (no enum here — mirrors complaints.unified — so new channels don't require a schema bump)."
+            },
+            "content_text": {
+              "type": "string",
+              "maxLength": 50000,
+              "description": "The inbound message text, echoed so ticket-svc can persist the channel_touch without re-fetching the raw event."
+            },
+            "external_thread_id": {
+              "type": ["string", "null"],
+              "maxLength": 255,
+              "description": "Channel-native conversation handle (Ops Spec §3 Rule 2). For email it is the normalised conversation root; for chat channels it is the per-customer handle (a candidate only — topic gates the decision)."
+            },
+            "received_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "Original receipt time of the inbound message (becomes the ticket/touch timestamp on materialisation)."
+            },
+            "language_hint": {
+              "type": ["string", "null"],
+              "description": "Optional language hint echoed from upstream."
+            },
+            "raw_metadata": {
+              "type": "object",
+              "description": "Forwarded channel-specific bag from complaints.raw (Ops Spec §3 Rule 2 + M12 RBI CMS).",
+              "additionalProperties": true
+            },
+            "attachments": {
+              "type": "array",
+              "description": "Echoed from complaints.identified after the P1b policy gate. Same item shape as complaints.raw.payload.content.attachments.",
+              "items": {
+                "type": "object",
+                "required": ["uri", "content_type"],
+                "properties": {
+                  "uri":          { "type": "string", "format": "uri" },
+                  "content_type": { "type": "string" },
+                  "size_bytes":   { "type": "integer", "minimum": 0 },
+                  "sha256":       { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+                  "filename":     { "type": "string", "maxLength": 255 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "classification": {
+              "type": "object",
+              "required": ["category", "product", "severity", "sentiment"],
+              "properties": {
+                "category": {
+                  "type": "string",
+                  "description": "Primary grievance type used for queue queries (denorm of primary_intent). Kept for backward compat.",
+                  "enum": [
+                    "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                    "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                    "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                    "branch_service", "fees_charges", "statement_request",
+                    "general_query", "other"
+                  ]
+                },
+                "primary_intent": {
+                  "type": "string",
+                  "description": "Multi-label canonical primary intent (Ops Spec §4).",
+                  "enum": [
+                    "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                    "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                    "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                    "branch_service", "fees_charges", "statement_request",
+                    "general_query", "other"
+                  ]
+                },
+                "secondary_intents": {
+                  "type": "array",
+                  "description": "Additional intents detected alongside primary_intent (Ops Spec §4 multi-label).",
+                  "items": {
+                    "type": "string",
+                    "enum": [
+                      "upi_dispute", "atm_dispute", "card_dispute", "neft_imps_dispute",
+                      "account_query", "kyc_issue", "loan_grievance", "deposit_grievance",
+                      "fraud_suspected", "internet_banking_issue", "mobile_banking_issue",
+                      "branch_service", "fees_charges", "statement_request",
+                      "general_query", "other"
+                    ]
+                  },
+                  "uniqueItems": true
+                },
+                "resolution_class": {
+                  "type": "string",
+                  "enum": ["A", "B", "C"],
+                  "description": "A=auto-resolvable · B=auto-ack + ops action · C=always HITL (Ops Spec §5)."
+                },
+                "sub_category": {
+                  "type": ["string", "null"],
+                  "description": "Free-form sub-classification, e.g. 'qr_payment_failure'."
+                },
+                "product": {
+                  "type": "string",
+                  "enum": [
+                    "upi", "atm", "debit_card", "credit_card", "savings_account",
+                    "current_account", "fixed_deposit", "recurring_deposit",
+                    "personal_loan", "home_loan", "education_loan", "auto_loan",
+                    "internet_banking", "mobile_banking", "demat", "insurance",
+                    "locker", "remittance", "not_applicable"
+                  ]
+                },
+                "severity": {
+                  "type": "string",
+                  "enum": ["P0", "P1", "P2", "P3", "P4"],
+                  "description": "P0=critical financial loss / fraud / regulatory; P4=informational."
+                },
+                "sentiment": {
+                  "type": "string",
+                  "enum": ["angry", "frustrated", "anxious", "neutral", "polite", "appreciative"]
+                },
+                "urgency_score": {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 1
+                },
+                "key_issues": {
+                  "type": "array",
+                  "items": { "type": "string" }
+                },
+                "entities": {
+                  "type": "object",
+                  "additionalProperties": true
+                }
+              }
+            },
+            "rbi_reportable": {
+              "type": "boolean",
+              "description": "True if this complaint qualifies for RBI Integrated Ombudsman Scheme reporting."
+            },
+            "rbi_reporting_reason": {
+              "type": ["string", "null"]
+            },
+            "root_cause_hypothesis": {
+              "type": ["string", "null"]
+            },
+            "confidence": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1,
+              "description": "Triage classifier's self-reported confidence."
+            },
+            "rationale": {
+              "type": ["string", "null"]
+            },
+            "detected_language": {
+              "type": "string",
+              "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$"
+            },
+            "model_fingerprint": {
+              "type": "object",
+              "required": ["model_name", "model_version", "prompt_version"],
+              "properties": {
+                "model_name": { "type": "string" },
+                "model_version": { "type": "string" },
+                "prompt_version": { "type": "string" },
+                "provider": { "type": "string", "enum": ["groq", "anthropic", "openai", "ollama-local", "vllm-local"] }
+              }
+            },
+            "intent_vector": {
+              "type": ["array", "null"],
+              "items": { "type": "number" },
+              "description": "Embedding of the canonical intent text (Ops Spec §3 Rule 3). Carried through ticket-svc so the indexer can upsert Qdrant keyed by the REAL ticket_id without a second embed. Present only when the message will become a new ticket (action none/related); absent for merge_into/reopen follow-ups that need no indexing."
+            },
+            "kind": {
+              "type": "string",
+              "enum": ["complaint", "request", "chitchat"],
+              "description": "Design §4: complaint (alleged deficiency in service) vs request (pure query/info-seeking). Decided on the deficiency/dissatisfaction/redress test, independent of topic intent; biased to complaint on doubt. ticket-svc auto-closes requests and excludes them from grievance queues / complaint counts / RBI reporting."
+            },
+            "merge_decision": {
+              "type": ["object", "null"],
+              "description": "Pre-ticket identity decision (Ops Spec §3). Reuses the complaints.triaged merge_decision shape so ticket-svc's applyMergeDecision handles it unchanged. action='none' (or null merge_decision) => create a NEW ticket; merge_into/child_of => append/child onto parent_ticket_id; reopen => reopen parent (soft-resolved, within grace, same topic); related => new ticket linked to parent_ticket_id.",
+              "required": ["action"],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": ["none", "merge_into", "child_of", "reopen", "related"]
+                },
+                "parent_ticket_id": { "type": ["string", "null"], "format": "uuid" },
+                "cosine_score": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+                "rationale": { "type": ["string", "null"] }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -54,47 +54,68 @@ func detectAndCreateEscalations(
 	rawText, _ := loadFirstInboundText(ctx, pool, ticketID)
 	lowerText := strings.ToLower(rawText)
 
-	triggers := buildTriggers(lowerText, p)
-	for _, t := range triggers {
-		if _, err := pool.Exec(ctx, `
-			INSERT INTO escalations (
-			    ticket_id, from_user_id, to_user_id,
-			    escalation_to_role, reason, reason_detail, escalation_level
-			) VALUES ($1, NULL, NULL, $2, $3, $4, $5)`,
-			ticketID, t.toRole, t.reason, t.detail, t.level,
-		); err != nil {
-			logger.Error().Err(err).
-				Str("ticket_id", ticketID.String()).
-				Str("reason", t.reason).
-				Msg("escalation insert failed")
-			continue
-		}
-		auditAfter, _ := json.Marshal(map[string]any{
-			"reason":  t.reason,
-			"to_role": t.toRole,
-			"level":   t.level,
-			"detail":  t.detail,
-		})
-		if _, err := audit.Append(ctx, pool, audit.Event{
-			Scope:      "ticket",
-			TicketID:   &ticketID,
-			ActorType:  "system",
-			ActorID:    "ticket-svc.escalation",
-			Action:     "escalation_triggered",
-			AfterState: auditAfter,
-			Reason:     t.detail,
-		}); err != nil {
-			logger.Warn().Err(err).
-				Str("ticket_id", ticketID.String()).
-				Msg("audit escalation_triggered failed (non-fatal)")
-		}
-		logger.Info().
+	for _, t := range buildTriggers(lowerText, p) {
+		createEscalation(ctx, pool, logger, ticketID, t)
+	}
+}
+
+// createEscalation inserts ONE escalation idempotently — a duplicate (ticket_id,
+// reason) is a no-op, so a Kafka redelivery or a re-triage never double-fires
+// the same escalation. On a real insert it audit-chains the event. Shared by the
+// triage-time detector and the agent-completed (low-confidence) path.
+func createEscalation(
+	ctx context.Context,
+	pool *pgxpool.Pool,
+	logger *zerolog.Logger,
+	ticketID uuid.UUID,
+	t escalationTrigger,
+) {
+	tag, err := pool.Exec(ctx, `
+		INSERT INTO escalations (
+		    ticket_id, from_user_id, to_user_id,
+		    escalation_to_role, reason, reason_detail, escalation_level
+		)
+		SELECT $1, NULL, NULL, $2, $3, $4, $5
+		 WHERE NOT EXISTS (
+		     SELECT 1 FROM escalations WHERE ticket_id = $1 AND reason = $3
+		 )`,
+		ticketID, t.toRole, t.reason, t.detail, t.level,
+	)
+	if err != nil {
+		logger.Error().Err(err).
 			Str("ticket_id", ticketID.String()).
 			Str("reason", t.reason).
-			Str("to_role", t.toRole).
-			Int("level", t.level).
-			Msg("escalation created")
+			Msg("escalation insert failed")
+		return
 	}
+	if tag.RowsAffected() == 0 {
+		return // already escalated for this reason — skip duplicate audit
+	}
+	auditAfter, _ := json.Marshal(map[string]any{
+		"reason":  t.reason,
+		"to_role": t.toRole,
+		"level":   t.level,
+		"detail":  t.detail,
+	})
+	if _, err := audit.Append(ctx, pool, audit.Event{
+		Scope:      "ticket",
+		TicketID:   &ticketID,
+		ActorType:  "system",
+		ActorID:    "ticket-svc.escalation",
+		Action:     "escalation_triggered",
+		AfterState: auditAfter,
+		Reason:     t.detail,
+	}); err != nil {
+		logger.Warn().Err(err).
+			Str("ticket_id", ticketID.String()).
+			Msg("audit escalation_triggered failed (non-fatal)")
+	}
+	logger.Info().
+		Str("ticket_id", ticketID.String()).
+		Str("reason", t.reason).
+		Str("to_role", t.toRole).
+		Int("level", t.level).
+		Msg("escalation created")
 }
 
 type escalationTrigger struct {
@@ -104,13 +125,29 @@ type escalationTrigger struct {
 	detail string
 }
 
-// keyword groups are flat string-contains matches against lowercased text.
-// Order matters within a list: the first match wins so reason_detail names
-// the most specific phrase the customer used.
+// keyword groups are WORD-BOUNDARY matches against lowercased text — so
+// "court" no longer fires on "courtesy"/"Court Road", and "rbi" needs no
+// space-padding hack. Order matters within a list: the first match wins so
+// reason_detail names the most specific phrase the customer used.
+type keyword struct {
+	display string
+	re      *regexp.Regexp
+}
+
+func words(ws ...string) []keyword {
+	out := make([]keyword, len(ws))
+	for i, w := range ws {
+		out[i] = keyword{display: w, re: regexp.MustCompile(`\b` + regexp.QuoteMeta(w) + `\b`)}
+	}
+	return out
+}
+
 var (
-	regulatorKeywords = []string{"ombudsman", "banking ombudsman", "reserve bank", " rbi "}
-	legalKeywords     = []string{"consumer court", "consumer forum", "legal notice", "lawyer", "court"}
-	supervisorKeywords = []string{"supervisor", "manager", "escalate this"}
+	regulatorKeywords = words("ombudsman", "banking ombudsman", "reserve bank", "rbi")
+	legalKeywords     = words("consumer court", "consumer forum", "legal notice", "lawyer", "court")
+	// Explicit "talk to a human" requests are a canonical escalation trigger.
+	supervisorKeywords = words("supervisor", "manager", "escalate this",
+		"talk to a person", "talk to a human", "speak to someone", "real person", "human agent")
 )
 
 func buildTriggers(lowerText string, p *events.ComplaintsTriagedPayload) []escalationTrigger {
@@ -156,23 +193,18 @@ func buildTriggers(lowerText string, p *events.ComplaintsTriagedPayload) []escal
 		})
 	}
 
-	// 5. Low confidence → senior agent review
-	if p.Confidence > 0 && p.Confidence < 0.5 {
-		triggers = append(triggers, escalationTrigger{
-			reason: reasonLowAIConfidence,
-			toRole: roleSeniorAgent,
-			level:  2,
-			detail: fmt.Sprintf("triage confidence %.2f below 0.5 threshold", p.Confidence),
-		})
-	}
+	// NB: low-AI-confidence escalation is NOT fired here — triage confidence is
+	// the classifier's, not the reply pipeline's. It fires on agent.completed
+	// (the agent-loop score) in agentCompletedHandler, which is the signal
+	// Ops Spec §8 actually means.
 
 	return triggers
 }
 
-func firstMatch(haystack string, needles []string) (string, bool) {
+func firstMatch(haystack string, needles []keyword) (string, bool) {
 	for _, n := range needles {
-		if strings.Contains(haystack, n) {
-			return n, true
+		if n.re.MatchString(haystack) {
+			return n.display, true
 		}
 	}
 	return "", false

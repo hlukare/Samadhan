@@ -141,12 +141,19 @@ SELECT
 
 type incidentDetail struct {
 	incidentListRow
-	FirstTicketAt   *time.Time         `json:"first_ticket_at"`
-	GeoPincode      *string            `json:"geo_pincode"`
-	ResolutionNotes *string            `json:"resolution_notes"`
-	CreatedAt       time.Time          `json:"created_at"`
-	UpdatedAt       time.Time          `json:"updated_at"`
+	FirstTicketAt   *time.Time          `json:"first_ticket_at"`
+	GeoPincode      *string             `json:"geo_pincode"`
+	ResolutionNotes *string             `json:"resolution_notes"`
+	CreatedAt       time.Time           `json:"created_at"`
+	UpdatedAt       time.Time           `json:"updated_at"`
 	AffectedTickets []incidentTicketRow `json:"affected_tickets"`
+	// Recommended resolution procedure for the cluster's category, with each
+	// step's done-state aggregated from the affected tickets (a step is done
+	// only when every affected ticket has completed it).
+	Playbook *playbookView `json:"playbook,omitempty"`
+	// State of the bulk_group_reply four-eyes co-sign that gates bulk-resolve:
+	// "none" | "pending" | "approved". The UI uses it to show the authorise step.
+	GroupCosignStatus string `json:"group_cosign_status"`
 }
 
 type incidentTicketRow struct {
@@ -221,6 +228,20 @@ SELECT t.id::text, t.ticket_no, t.status, t.severity, t.category, t.opened_at,
 			}
 		}
 
+		// Resolution procedure for the cluster's category — the per-incident
+		// next-best-action, with each step aggregated from the affected tickets.
+		if d.AffectedCategory != nil && *d.AffectedCategory != "" {
+			d.Playbook = incidentPlaybook(ctx, pool, d.ID, *d.AffectedCategory, d.Status)
+		}
+
+		// Bulk-resolve co-sign gate state (latest bulk_group_reply request).
+		d.GroupCosignStatus = "none"
+		_ = pool.QueryRow(ctx, `
+			SELECT COALESCE((SELECT status FROM four_eyes_requests
+			                  WHERE incident_id = $1 AND action_type = 'bulk_group_reply'
+			                  ORDER BY requested_at DESC LIMIT 1), 'none')`,
+			d.ID).Scan(&d.GroupCosignStatus)
+
 		httpx.WriteJSON(w, http.StatusOK, d)
 	}
 }
@@ -228,17 +249,17 @@ SELECT t.id::text, t.ticket_no, t.status, t.severity, t.category, t.opened_at,
 // ----- compliance: paginated audit chain ----------------------------------
 
 type auditPageRow struct {
-	ID         string    `json:"id"`
-	At         time.Time `json:"at"`
-	Scope      string    `json:"scope"`
-	Action     string    `json:"action"`
-	ActorType  string    `json:"actor_type"`
-	ActorID    *string   `json:"actor_id"`
-	Reason     *string   `json:"reason"`
-	TicketID   *string   `json:"ticket_id"`
-	TicketNo   *string   `json:"ticket_no"`
-	PrevHash   string    `json:"prev_hash"`
-	ThisHash   string    `json:"this_hash"`
+	ID        string    `json:"id"`
+	At        time.Time `json:"at"`
+	Scope     string    `json:"scope"`
+	Action    string    `json:"action"`
+	ActorType string    `json:"actor_type"`
+	ActorID   *string   `json:"actor_id"`
+	Reason    *string   `json:"reason"`
+	TicketID  *string   `json:"ticket_id"`
+	TicketNo  *string   `json:"ticket_no"`
+	PrevHash  string    `json:"prev_hash"`
+	ThisHash  string    `json:"this_hash"`
 }
 
 func handleListAudit(pool *pgxpool.Pool) http.HandlerFunc {

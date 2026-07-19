@@ -2,9 +2,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://samadhan.ubi/contracts/kafka/complaints.triaged.v1",
   "title": "complaints.triaged v1",
-  "description": "Emitted by the AI triage service after classification. Includes category, severity, sentiment, language, RBI-reportability, and an opaque model fingerprint for reproducibility.",
-  "x-producers": ["ai-service"],
-  "x-consumers": ["ticket-svc", "routing-engine", "analytics", "cluster-detector"],
+  "description": "Emitted by ticket-svc AFTER materialising the ticket (pipeline reorder, Ops Spec §3). Carries the real ticket_id plus the classification computed pre-ticket by ai-service. Downstream: ai-service agent_worker drafts the reply; ai-service indexer upserts Qdrant (new tickets only, via the carried intent_vector); cluster-detector clusters.",
+  "x-producers": ["ticket-svc"],
+  "x-consumers": ["ai-service", "analytics", "cluster-detector"],
   "allOf": [
     { "$ref": "_common.schema.json" },
     {
@@ -18,6 +18,20 @@
           "properties": {
             "ticket_id": { "type": "string", "format": "uuid" },
             "triage_id": { "type": "string", "format": "uuid" },
+            "customer_id": {
+              "type": ["string", "null"],
+              "format": "uuid",
+              "description": "Resolved customer, carried from complaints.classified so the indexer can scope Qdrant dedup by customer without a DB read."
+            },
+            "is_new_ticket": {
+              "type": "boolean",
+              "description": "True when materialisation created a fresh ticket row (new/child_of/related). The indexer upserts Qdrant only for new tickets; append/reopen follow-ups are never emitted on this topic."
+            },
+            "intent_vector": {
+              "type": ["array", "null"],
+              "items": { "type": "number" },
+              "description": "Intent-text embedding carried from complaints.classified so the indexer can upsert Qdrant keyed by the real ticket_id without re-embedding (Ops Spec §3 Rule 3)."
+            },
             "classification": {
               "type": "object",
               "required": ["category", "product", "severity", "sentiment"],

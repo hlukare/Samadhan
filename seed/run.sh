@@ -22,6 +22,12 @@ fi
 : "${POSTGRES_USER:=samadhan}"
 : "${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}"
 : "${POSTGRES_DB:=samadhan}"
+: "${DB_ENC_KEY:?DB_ENC_KEY must be set (pgcrypto key for identities.value_enc)}"
+
+# Inject the pgcrypto key into each psql connection as the app.enc_key GUC, so
+# seeds that encrypt identities (pgp_sym_encrypt / hmac) can read it. Passed
+# from the operator's env via PGOPTIONS — never stored in the database.
+ENCOPT=(-e "PGOPTIONS=-c app.enc_key=${DB_ENC_KEY}")
 
 # Host-side DSN (script runs OUTSIDE the docker network)
 DSN="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@localhost:${POSTGRES_HOST_PORT}/${POSTGRES_DB}?sslmode=disable"
@@ -75,7 +81,7 @@ SQL
             continue
         fi
         echo "    -> ${base}"
-        docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+        docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
             < "${f}" >> /tmp/samadhan-migrate.log 2>&1 || {
             echo "Migration ${base} failed. Tail of log:"
             tail -30 /tmp/samadhan-migrate.log
@@ -87,7 +93,12 @@ SQL
     done
 fi
 
-echo "==> Seeding Dex-mirrored users"
+echo "==> Seeding demo users (roles + demo_stage assignees)"
+# These fixed demo users back demo_stage.sh's assignee UUIDs and give Auth0 login
+# something to resolve roles against. Under Auth0 a real user may already own one
+# of these usernames/emails, so skip on ANY unique conflict (id/external_id/
+# username/email) rather than only external_id — otherwise a pre-existing Auth0
+# 'admin' collides on username and aborts the seed.
 docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" <<'SQL'
 INSERT INTO users (id, external_id, username, display_name, email, status)
 VALUES
@@ -95,7 +106,7 @@ VALUES
     ('22222222-2222-2222-2222-222222222222', '00000000-0000-0000-0000-000000000002', 'supervisor', 'Demo Supervisor', 'supervisor@samadhan.local', 'active'),
     ('33333333-3333-3333-3333-333333333333', '00000000-0000-0000-0000-000000000003', 'compliance', 'Demo Compliance', 'compliance@samadhan.local', 'active'),
     ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-000000000004', 'admin',      'Demo Admin',      'admin@samadhan.local',      'active')
-ON CONFLICT (external_id) DO NOTHING;
+ON CONFLICT DO NOTHING;
 
 INSERT INTO user_roles (user_id, role_id)
 SELECT u.id, r.id
@@ -113,24 +124,51 @@ echo "==> Seeding complaint_categories (Ops Spec §5)"
 docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
     < "${ROOT}/seed/complaint_categories.sql"
 
+echo "==> Seeding resolution playbooks (Ops Spec §5/§12 — next-best actions)"
+docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+    < "${ROOT}/seed/playbooks.sql"
+
 echo "==> Seeding branches + queues (Ops Spec §7)"
 docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
     < "${ROOT}/seed/branches_and_queues.sql"
+
+echo "==> Seeding branch staffing (agents, queue memberships, presence)"
+docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+    < "${ROOT}/seed/staffing.sql"
 
 echo "==> Seeding RBI master circulars (Master Plan §5 RAG corpus)"
 docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
     < "${ROOT}/seed/rbi_circulars.sql"
 
 echo "==> Seeding mock transactions (M8 check_transaction tool)"
-docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+# ENCOPT: transaction beneficiary PII is encrypted at rest (migration 029), so
+# this seed needs app.enc_key just like the customer/identity seeds below.
+docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
     < "${ROOT}/seed/mock_transactions.sql"
 
 echo "==> Seeding 5 000 demo customers (M11 cluster-detector population)"
-docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
     < "${ROOT}/seed/demo_customers.sql"
 
-echo "==> Seed complete"
-docker exec samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-    "SELECT username, display_name, email FROM users ORDER BY username;"
-docker exec samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
-    "SELECT code, resolution_class, default_severity FROM complaint_categories ORDER BY resolution_class, code;"
+echo "==> Seeding editable demo-official customers + accounts (Slice 3 walkthrough)"
+docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+    < "${ROOT}/seed/demo_official_customers.sql"
+
+# Operator-entered demo customers, generated by `make export-customers`. Only
+# present once you've added people via the admin "Demo customers" screen and
+# exported them — skipped silently otherwise.
+if [[ -f "${ROOT}/seed/demo_ui_customers.sql" ]]; then
+    echo "==> Seeding admin-UI demo customers (seed/demo_ui_customers.sql)"
+    docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+        < "${ROOT}/seed/demo_ui_customers.sql"
+fi
+
+# echo "==> Seeding real-channel demo customer (edit seed/demo_real_channels.sql with your phone/email)"
+# docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 \
+#     < "${ROOT}/seed/demo_real_channels.sql"
+
+# echo "==> Seed complete"
+# docker exec samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+#     "SELECT username, display_name, email FROM users ORDER BY username;"
+# docker exec samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -c \
+#     "SELECT code, resolution_class, default_severity FROM complaint_categories ORDER BY resolution_class, code;"

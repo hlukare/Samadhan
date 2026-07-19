@@ -8,36 +8,16 @@
 .DEFAULT_GOAL := help
 SHELL := /bin/bash
 
-ifneq (,$(wildcard .env))
-    include .env
-    export
-endif
-
-.PHONY: help up down logs reset seed \
+.PHONY: help up down logs reset seed export-customers bootstrap-admin analytics-seed \
         codegen codegen-go codegen-py codegen-ts codegen-sql \
         validate lint test build clean check-tools \
-        m6-redact m7-rag-reindex pull-base-images
-
-IMAGE_PULL_RETRIES ?= 10
-BASE_IMAGES := \
-	postgres:16-alpine \
-	apache/kafka:3.9.2 \
-	redis:7-alpine \
-	qdrant/qdrant:v1.11.0 \
-	minio/minio:RELEASE.2024-10-13T13-34-11Z \
-	clamav/clamav:1.4 \
-	dexidp/dex:v2.41.1 \
-	axllent/mailpit:v1.20 \
-	golang:1.25-alpine \
-	python:3.12-slim \
-	node:20-alpine \
-	gcr.io/distroless/static-debian12:nonroot
+        m6-redact m7-rag-reindex eval
 
 # -----------------------------------------------------------------------------
 # Stack lifecycle
 # -----------------------------------------------------------------------------
-up: pull-base-images ## Start all services in background (waits until healthy)
-	docker compose up -d --build --wait
+up: ## Start all services in background (waits until healthy)
+	docker compose up -d --wait
 
 down: ## Stop all services (keeps volumes)
 	docker compose down
@@ -47,8 +27,7 @@ logs: ## Tail logs from all services
 
 reset: ## Wipe volumes, recreate stack, re-seed (DESTRUCTIVE for local data)
 	docker compose down -v
-	$(MAKE) pull-base-images
-	docker compose up -d --build --wait
+	docker compose up -d --wait
 	$(MAKE) seed
 
 # -----------------------------------------------------------------------------
@@ -56,6 +35,12 @@ reset: ## Wipe volumes, recreate stack, re-seed (DESTRUCTIVE for local data)
 # -----------------------------------------------------------------------------
 seed: ## Load seed data (customers, txns, RBI circulars, demo tickets)
 	./seed/run.sh
+
+export-customers: ## Snapshot admin-UI demo customers into seed/demo_ui_customers.sql (reset-safe)
+	./seed/export_customers.sh
+
+bootstrap-admin: ## Create the first admin login + role (EMAIL=you@bank.com PASSWORD=... ; run after `make seed`)
+	./seed/bootstrap_admin.sh "$(EMAIL)" "$(PASSWORD)"
 
 demo: ## Inject 20 demo complaints through the live pipeline (after `make up && make seed`)
 	./seed/demo_tickets.sh
@@ -69,6 +54,10 @@ demo-full: ## One-shot fully-populated demo: wipe + inject + stage (after `make 
 
 demo-trends: ## (Re)generate the Trends page root-cause narratives via ai-service (idempotent)
 	./seed/demo_trends.sh
+
+analytics-seed: ## Seed ~2k synthetic complaints for the analytics BI layer (idempotent; after `make up && make seed`)
+	docker exec -i samadhan-postgres psql -U $${POSTGRES_USER:-samadhan} -d $${POSTGRES_DB:-samadhan} \
+		-v ON_ERROR_STOP=1 < seed/analytics_demo_seed.sql
 
 # -----------------------------------------------------------------------------
 # Codegen (contracts/ -> generated code; NEVER hand-edit generated files)
@@ -91,22 +80,6 @@ codegen-sql:
 # -----------------------------------------------------------------------------
 # Quality
 # -----------------------------------------------------------------------------
-pull-base-images: ## Pre-pull external base images one at a time with retries
-	@set -e; \
-	for img in $(BASE_IMAGES); do \
-		echo "==> pulling $$img"; \
-		tries=1; \
-		until docker pull "$$img"; do \
-			if [[ $$tries -ge $(IMAGE_PULL_RETRIES) ]]; then \
-				echo "failed: $$img"; \
-				exit 1; \
-			fi; \
-			tries=$$((tries + 1)); \
-			echo "retry $$tries/$(IMAGE_PULL_RETRIES) for $$img"; \
-			sleep 5; \
-		done; \
-	done
-
 validate: ## Validate contracts (JSON parse + DDL apply + enum cross-check)
 	./ops/validate-contracts.sh
 
@@ -135,6 +108,9 @@ m6-redact: ## Run the DPDP redaction sweep (LEGAL_HOLD_DAYS overrides the hold)
 m7-rag-reindex: ## Chunk + embed RBI circulars and SOPs; upsert into Qdrant
 	docker exec samadhan-ai-service python -m app.rag.indexer
 
+eval: ## Offline LLM-as-judge eval over recent drafts (faithfulness/safety/resolution)
+	docker exec samadhan-ai-service python -m app.eval.eval_drafts
+
 # -----------------------------------------------------------------------------
 # M18 — Notification dispatcher (Ops Spec §6, §11.2)
 # -----------------------------------------------------------------------------
@@ -155,11 +131,10 @@ m18-mailpit: ## Open the Mailpit inbox in the default browser
 # -----------------------------------------------------------------------------
 # Dev convenience
 # -----------------------------------------------------------------------------
-wipe-tickets: ## Drop all DB data + Qdrant index + re-seed (keeps services running)
-	@docker exec samadhan-postgres psql -U $${POSTGRES_USER:-samadhan} -d $${POSTGRES_DB:-samadhan} \
-		-c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO public;" >/dev/null
-	@$(MAKE) --no-print-directory seed >/dev/null
-	@curl -s -X DELETE http://localhost:6333/collections/ticket_intent_vectors >/dev/null
+wipe-tickets: ## Wipe ticket/complaint/conversation data only (KEEPS customers, accounts, users, seed data)
+	@docker exec samadhan-postgres psql -U $${POSTGRES_USER:-samadhan} -d $${POSTGRES_DB:-samadhan} -v ON_ERROR_STOP=1 \
+		-c "SET client_min_messages=warning; TRUNCATE tickets, conversations, incidents, complaints_raw_dedup, complaints_shadow, service_requests, root_cause_narratives, audit_events RESTART IDENTITY CASCADE; ALTER SEQUENCE ticket_no_seq RESTART WITH 1;" >/dev/null
+	@curl -s -X DELETE http://localhost:6333/collections/ticket_intent_vectors >/dev/null || true
 	@docker restart samadhan-ai-service >/dev/null
 	@docker exec samadhan-postgres psql -U $${POSTGRES_USER:-samadhan} -d $${POSTGRES_DB:-samadhan} \
 		-tAc "SELECT 'wiped. tickets=' || COUNT(*) FROM tickets;"

@@ -315,14 +315,26 @@ CREATE TABLE identities (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     customer_id     UUID NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
     type            VARCHAR(32) NOT NULL
-                    CHECK (type IN ('phone','email','vpa','account_number','twitter_handle','branch_walk_in_id')),
-    value           VARCHAR(255) NOT NULL,
+                    CHECK (type IN ('phone','email','vpa','account_number','twitter_handle','branch_walk_in_id','telegram')),
+    -- PII at rest: value_enc is pgp_sym_encrypt(plaintext, app.enc_key); the
+    -- plaintext never lands on disk. value_bidx is hmac(plaintext, key,'sha256')
+    -- — a deterministic "blind index" so equality lookups and per-customer
+    -- uniqueness work without decrypting. Search/lookup is on value_bidx;
+    -- display reads decrypt value_enc with current_setting('app.enc_key').
+    value_enc       BYTEA NOT NULL,
+    value_bidx      BYTEA NOT NULL,
     source          VARCHAR(40),                             -- channel that proved this identity
     verified_at     TIMESTAMPTZ,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    UNIQUE (type, value)
+    -- Slice 3b: per-customer uniqueness (not global) so one phone/email can front
+    -- several CIFs (shared family number, joint holders). Resolution picks one
+    -- deterministically; the auth handler considers all CIFs behind the handle.
+    -- Uniqueness is on the blind index (deterministic), giving the same
+    -- guarantee the old UNIQUE(...,value) did.
+    UNIQUE (customer_id, type, value_bidx)
 );
-COMMENT ON TABLE identities IS 'Customer identifier mappings. (type, value) UNIQUE — same phone never maps to two customers.';
+COMMENT ON TABLE identities IS 'Customer identifier mappings. value encrypted at rest (value_enc) with an HMAC blind index (value_bidx) for lookup/uniqueness. A value MAY map to several customers (Slice 3b multi-CIF); a customer cannot hold the same identity twice.';
+CREATE INDEX idx_identities_type_value ON identities(type, value_bidx);
 
 CREATE TABLE incidents (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -363,10 +375,41 @@ COMMENT ON TABLE complaint_categories IS
     'Lookup for canonical complaint intent codes. resolution_class (A/B/C) gates auto-send (Ops Spec §5); default_severity is the floor before rule-engine adjustments (Ops Spec §4). Seeded via seed/complaint_categories.sql.';
 CREATE INDEX idx_complaint_categories_class ON complaint_categories(resolution_class);
 
+-- Conversation layer: the chat session a customer holds on one channel. Tickets
+-- are grievances raised *within* a conversation; chit-chat / requests are
+-- ticketless touches on it. Key: (customer_id, channel, external_thread_id),
+-- reused within a 7-day idle window.
+CREATE TABLE conversations (
+    id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    customer_id         UUID NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+    channel             VARCHAR(40) NOT NULL,
+    external_thread_id  VARCHAR(255),                       -- chat_id / wa_id / email token; NULL for IVR/branch
+    status              VARCHAR(20) NOT NULL DEFAULT 'active'
+                        CHECK (status IN ('active','idle')),
+    assurance_tier      VARCHAR(20) NOT NULL DEFAULT 'STUB'
+                        CHECK (assurance_tier IN ('ANONYMOUS','STUB','VERIFIED')),
+    verified_until      TIMESTAMPTZ,                        -- VERIFIED expiry (moved off tickets)
+    opened_at           TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_activity_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+COMMENT ON TABLE conversations IS
+    'Per-channel chat session. Holds verification (assurance_tier/verified_until). Tickets link via tickets.conversation_id; touches via channel_touches.conversation_id.';
+CREATE INDEX idx_conversations_lookup ON conversations(customer_id, channel, external_thread_id, last_activity_at DESC);
+CREATE TRIGGER trg_conversations_updated_at BEFORE UPDATE ON conversations
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
 CREATE TABLE tickets (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     ticket_no               VARCHAR(40) UNIQUE NOT NULL,   -- SAM-2026-000001
     customer_id             UUID NOT NULL REFERENCES customers(id) ON DELETE RESTRICT,
+
+    -- Design §4: complaint (alleged deficiency in service) vs request (pure
+    -- query). Requests are auto-closed and excluded from grievance queues /
+    -- complaint counts / RBI reporting. Default 'complaint' (bias to complaint).
+    kind                    VARCHAR(20) NOT NULL DEFAULT 'complaint'
+                            CHECK (kind IN ('complaint','request','chitchat')),
 
     -- Triage denorms for query speed (authoritative copy in triage table)
     category                VARCHAR(40),
@@ -384,9 +427,11 @@ CREATE TABLE tickets (
     ambiguous_identity      BOOLEAN NOT NULL DEFAULT FALSE,
     assurance_tier          VARCHAR(20) NOT NULL DEFAULT 'STUB'
                             CHECK (assurance_tier IN ('ANONYMOUS','STUB','VERIFIED')),
+    verified_until          TIMESTAMPTZ,                    -- Slice 3: VERIFIED expiry (conversation-scoped auth)
     -- Ops Spec §3 Rule 2: channel-native conversation handle.
     -- WhatsApp: wa_id; email: In-Reply-To Message-Id; RBI CMS: cms_complaint_id.
     external_thread_id      VARCHAR(255),
+    conversation_id         UUID REFERENCES conversations(id) ON DELETE SET NULL,  -- the conversation the grievance was raised in
 
     -- State
     status                  VARCHAR(30) NOT NULL DEFAULT 'open'
@@ -437,9 +482,10 @@ CREATE TRIGGER trg_tickets_updated_at BEFORE UPDATE ON tickets
 
 CREATE TABLE channel_touches (
     id                      UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    ticket_id               UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    ticket_id               UUID REFERENCES tickets(id) ON DELETE CASCADE,   -- NULL for ticketless touches (chit-chat / request)
+    conversation_id         UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     channel                 VARCHAR(40) NOT NULL
-                            CHECK (channel IN ('whatsapp','email','ivr','rbi_cms','twitter','branch','letter','internet_banking','mobile_app','atm','sms','twitter_dm','ivr_callback')),
+                            CHECK (channel IN ('whatsapp','email','ivr','rbi_cms','twitter','branch','letter','internet_banking','mobile_app','atm','sms','twitter_dm','ivr_callback','telegram')),
     direction               VARCHAR(4) NOT NULL CHECK (direction IN ('in','out')),
     external_message_id     VARCHAR(255),                  -- channel-provided ID
     external_thread_id      VARCHAR(255),                  -- Ops Spec §3 Rule 2 (denorm of tickets.external_thread_id)
@@ -454,7 +500,7 @@ CREATE TABLE channel_touches (
     received_at             TIMESTAMPTZ NOT NULL,
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
-COMMENT ON TABLE channel_touches IS 'Every inbound and outbound message tied to a ticket. raw_metadata is opaque (channel-specific).';
+COMMENT ON TABLE channel_touches IS 'Every inbound and outbound message on a conversation; ticket_id NULL for ticketless (chit-chat / request). raw_metadata is opaque (channel-specific).';
 
 CREATE TABLE complaints_raw_dedup (
     dedup_key    CHAR(64) PRIMARY KEY,
@@ -533,7 +579,30 @@ CREATE TABLE draft_replies (
     tokens_input        INTEGER NOT NULL DEFAULT 0,
     tokens_output       INTEGER NOT NULL DEFAULT 0,
     agent_trace         JSONB,                             -- LangGraph step trace if requested
+    review              JSONB,                             -- supervisor/critic verdict (grounded/safe/resolves/issues/verdict)
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Customer satisfaction (CSAT) captured on the public status page after a
+-- complaint is resolved/closed. One rating per ticket (latest wins).
+CREATE TABLE ticket_feedback (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    ticket_id   UUID NOT NULL UNIQUE REFERENCES tickets(id) ON DELETE CASCADE,
+    rating      SMALLINT NOT NULL CHECK (rating BETWEEN 1 AND 5),
+    comment     TEXT,
+    at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Resolution template / macro library (PS: "suggest resolution templates").
+-- Agents insert these into a reply and edit; category NULL = any category.
+CREATE TABLE reply_templates (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    title       VARCHAR(120) NOT NULL UNIQUE,
+    category    VARCHAR(40),                       -- NULL = applies to any category
+    language    VARCHAR(8) NOT NULL DEFAULT 'en-IN',
+    body        TEXT NOT NULL,
+    active      BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 COMMENT ON TABLE draft_replies IS 'AI- or agent-edited reply drafts. sent flag flips when Notification Dispatcher confirms dispatch.';
 
@@ -623,7 +692,7 @@ CREATE TABLE escalations (
                             'manual_supervisor','manual_agent','customer_request',
                             'regulatory_priority','fraud_suspected',
                             'class_c_unpicked','low_ai_confidence','reopen_repeated',
-                            'customer_rejection','legal_threat')),
+                            'customer_rejection','legal_threat','io_review_overdue')),
     reason_detail       TEXT,
     escalation_level    INTEGER NOT NULL CHECK (escalation_level BETWEEN 1 AND 7),
     at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -674,11 +743,13 @@ CREATE INDEX idx_io_reviews_pending   ON internal_ombudsman_reviews(decision)
 
 CREATE TABLE four_eyes_requests (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    ticket_id       UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    ticket_id       UUID REFERENCES tickets(id) ON DELETE CASCADE,        -- nullable: a bulk request is group-scoped
+    incident_id     UUID REFERENCES incidents(id) ON DELETE CASCADE,      -- set for action_type='bulk_group_reply'
     action_type     VARCHAR(40) NOT NULL
                     CHECK (action_type IN (
                         'manual_merge_override','close_without_reply',
-                        'audit_redaction_edit','large_refund','class_b_auto_send_borderline')),
+                        'audit_redaction_edit','large_refund','class_b_auto_send_borderline',
+                        'bulk_group_reply')),
     action_payload  JSONB NOT NULL DEFAULT '{}'::jsonb,
     requested_by    UUID NOT NULL REFERENCES users(id) ON DELETE RESTRICT,
     requested_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -686,7 +757,8 @@ CREATE TABLE four_eyes_requests (
                     CHECK (status IN ('pending','approved','denied','withdrawn','expired')),
     approver_id     UUID REFERENCES users(id) ON DELETE SET NULL,
     approved_at     TIMESTAMPTZ,
-    note            TEXT
+    note            TEXT,
+    CONSTRAINT four_eyes_scope_chk CHECK (ticket_id IS NOT NULL OR incident_id IS NOT NULL)
 );
 COMMENT ON TABLE four_eyes_requests IS
     'Supervisor co-sign queue (Ops Spec section 8). Hard rule: certain actions never commit without a second pair of eyes.';
@@ -875,7 +947,13 @@ CREATE TABLE mock_transactions (
                         )),
     failure_reason      TEXT,
     beneficiary_vpa     VARCHAR(120),
-    beneficiary_account VARCHAR(20),
+    -- beneficiary_account encrypted at rest (PII: where the money went).
+    -- _enc = pgp_sym_encrypt(plaintext, app.enc_key); _bidx = hmac(...) blind
+    -- index so the root-cause cluster query can GROUP failed credits by mule
+    -- account without decrypting. beneficiary_ifsc stays plaintext — it's a
+    -- public bank-branch routing code, not personal data.
+    beneficiary_account_enc  BYTEA,
+    beneficiary_account_bidx BYTEA,
     beneficiary_ifsc    VARCHAR(11),
     initiated_at        TIMESTAMPTZ NOT NULL,
     settled_at          TIMESTAMPTZ,
@@ -884,6 +962,54 @@ CREATE TABLE mock_transactions (
 COMMENT ON TABLE mock_transactions IS
     'Demo-only stand-in for Finacle / NPCI transaction lookup, queried by the '
     'check_transaction agent tool. Prod swaps for a real RPC.';
+
+-- Slice 3 (design §4): per-conversation OTP/knowledge challenge state.
+CREATE TABLE auth_challenges (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    ticket_id        UUID REFERENCES tickets(id) ON DELETE CASCADE,    -- nullable: request flow has no ticket
+    conversation_id  UUID NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    channel          VARCHAR(40) NOT NULL,
+    otp_hash         TEXT NOT NULL,                         -- hash, never the plaintext code
+    candidate_cifs   JSONB NOT NULL DEFAULT '[]'::jsonb,    -- CIFs behind the handle (≥1)
+    stage            VARCHAR(20) NOT NULL DEFAULT 'otp'
+                     CHECK (stage IN ('otp','knowledge','done')),
+    -- Why the challenge was issued: 'balance' disclosure (Slice 3) or ticketless
+    -- 'status' check. handleAuthReply branches on this after a correct OTP.
+    purpose          VARCHAR(40) NOT NULL DEFAULT 'balance'
+                     CHECK (purpose IN ('balance','status')),
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    status           VARCHAR(20) NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending','verified','failed','expired')),
+    verified_cif     VARCHAR(32),
+    -- verified_account encrypted at rest (PII: the verified account number).
+    -- pgp_sym_encrypt(plaintext, app.enc_key); write-only, never searched.
+    verified_account_enc BYTEA,
+    expires_at       TIMESTAMPTZ NOT NULL,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+COMMENT ON TABLE auth_challenges IS
+    'Slice 3 (design §5): OTP/knowledge challenge per conversation. otp_hash is a hash. One live (pending) row per conversation.';
+CREATE UNIQUE INDEX uq_auth_challenge_live ON auth_challenges(conversation_id) WHERE status = 'pending';
+
+-- Slice 3 (design §4): demo-only account/balance backing store. Populated via
+-- the admin "Demo customers" screen; prod swaps for the Finacle RPC.
+CREATE TABLE mock_accounts (
+    id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    cif             VARCHAR(32) NOT NULL,
+    account_number  VARCHAR(40) UNIQUE NOT NULL,
+    account_type    VARCHAR(20) NOT NULL DEFAULT 'savings'
+                    CHECK (account_type IN ('savings','current','loan','deposit')),
+    balance_paise   BIGINT NOT NULL DEFAULT 0,
+    currency        CHAR(3) NOT NULL DEFAULT 'INR',
+    status          VARCHAR(20) NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active','dormant','closed')),
+    source          VARCHAR(40),                            -- 'admin_ui' | 'seed'
+    opened_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+COMMENT ON TABLE mock_accounts IS
+    'Demo-only account/balance store (Slice 3). A CIF may have several rows (multi-account). Prod swaps for the Finacle RPC.';
+CREATE INDEX idx_mock_accounts_cif ON mock_accounts(cif);
 
 -- ----- M6: DPDP redaction forensic log (Ops Spec §11.3) ---------------------
 -- One row per (customer, table, column-batch) wiped by the redaction job.
@@ -905,6 +1031,40 @@ CREATE TABLE redaction_log (
 COMMENT ON TABLE redaction_log IS
     'Forensic log of DPDP redactions (Ops Spec §11.3). One row per (customer, table, column-batch). '
     'audit_event_id links to the hash-chained tombstone proving the redaction.';
+
+-- Resolution playbooks: the data-driven SOP per complaint category (Ops Spec §5
+-- A/B/C + §12 case flows). `steps` is an ordered JSONB array; each step is
+-- {key,label,role,signal,detail}. `signal` is how a step auto-completes from
+-- ticket state (e.g. ops_completed, reply_sent, four_eyes_clear, status_resolved,
+-- annexure, card_block, otp_verified, io_review) or 'manual' for an explicit
+-- check-off. This is the "next-best actions" surface — what the agent does to
+-- RESOLVE, not just reply. Bank-configurable, not hardcoded.
+CREATE TABLE resolution_playbooks (
+    id               UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    category         VARCHAR(40) UNIQUE NOT NULL,   -- matches complaint_categories.code
+    resolution_class VARCHAR(4) NOT NULL CHECK (resolution_class IN ('A','B','C')),
+    title            VARCHAR(120) NOT NULL,
+    steps            JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+COMMENT ON TABLE resolution_playbooks IS
+    'Data-driven resolution SOP per category. steps = ordered [{key,label,role,signal,detail}]; '
+    'signal drives auto-completion from ticket state. Surfaced as the ticket/incident next-steps checklist.';
+
+-- Per-ticket completion of a playbook step that has no auto-signal (signal=manual).
+-- Auto-signalled steps derive their done-state from ticket facts and are NOT
+-- written here. PK (ticket_id, step_key) makes a check-off idempotent.
+CREATE TABLE ticket_playbook_progress (
+    ticket_id    UUID NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    step_key     VARCHAR(60) NOT NULL,
+    completed_by UUID REFERENCES users(id) ON DELETE SET NULL,
+    completed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    note         TEXT,
+    PRIMARY KEY (ticket_id, step_key)
+);
+COMMENT ON TABLE ticket_playbook_progress IS
+    'Manual check-offs of playbook steps (signal=manual). Auto-signalled steps are derived, not stored.';
 
 -- =============================================================================
 -- INDEXES (Day 1, per master plan §10.4)
@@ -934,7 +1094,9 @@ CREATE INDEX idx_channel_touches_thread ON channel_touches(channel, external_thr
                                         WHERE external_thread_id IS NOT NULL;
 
 CREATE INDEX idx_identities_customer    ON identities(customer_id);
-CREATE INDEX idx_identities_phone_trgm  ON identities USING gin (value gin_trgm_ops) WHERE type = 'phone';
+-- (dropped idx_identities_phone_trgm: trigram fuzzy match cannot work on
+-- encrypted value_enc, and no code ever used it. Lookups are exact-match on
+-- the value_bidx blind index.)
 
 CREATE INDEX idx_agent_runs_ticket_at   ON agent_runs(ticket_id, started_at DESC);
 CREATE INDEX idx_agent_runs_status      ON agent_runs(status, started_at DESC)

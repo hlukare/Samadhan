@@ -7,17 +7,33 @@ import { revalidatePath } from "next/cache";
 import {
   addTicketNote,
   changeTicketStatus,
+  checkPlaybookStep,
+  draftReplyWithAI,
+  fetchReplyTemplates,
   generateAnnexure,
   reassignTicket,
   requestFourEyes,
   sendDraft,
   sendManualReply,
   submitToRBICMS,
+  type ReplyTemplate,
 } from "@/lib/api";
 
 export type ActionResult =
   | { ok: true; message: string }
   | { ok: false; message: string };
+
+// Resolution template library — lazy-loaded by the reply composer. Never
+// throws; an empty list just means no templates / a fetch error.
+export async function listReplyTemplatesAction(
+  category?: string,
+): Promise<ReplyTemplate[]> {
+  try {
+    return await fetchReplyTemplates(category);
+  } catch {
+    return [];
+  }
+}
 
 // Manual agent workspace actions ------------------------------------------
 
@@ -36,6 +52,45 @@ export async function sendManualReplyWithToast(
     };
   } catch (e) {
     return { ok: false, message: e instanceof Error ? e.message : "Failed to send reply" };
+  }
+}
+
+// On-demand "Draft with AI" for the reply composer. Returns the drafted text
+// for the client to drop into the textarea (never throws — the composer shows
+// the message via toast and the agent can still type their own reply).
+export type DraftResult =
+  | { ok: true; body: string; subject: string | null }
+  | { ok: false; message: string };
+
+export async function draftReplyWithAIAction(
+  ticketId: string,
+  instruction?: string,
+): Promise<DraftResult> {
+  try {
+    const draft = await draftReplyWithAI(ticketId, instruction);
+    return { ok: true, body: draft.body, subject: draft.subject };
+  } catch (e) {
+    return {
+      ok: false,
+      message: e instanceof Error ? e.message : "Failed to draft with AI",
+    };
+  }
+}
+
+export async function checkPlaybookStepWithToast(
+  ticketId: string,
+  stepKey: string,
+  done: boolean,
+): Promise<ActionResult> {
+  try {
+    await checkPlaybookStep(ticketId, stepKey, done);
+    revalidatePath(`/tickets/${ticketId}`);
+    return { ok: true, message: done ? "Step marked done" : "Step reopened" };
+  } catch (e) {
+    return {
+      ok: false,
+      message: e instanceof Error ? e.message : "Failed to update step",
+    };
   }
 }
 

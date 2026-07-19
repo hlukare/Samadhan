@@ -1,13 +1,20 @@
 import { redirect } from "next/navigation";
 
 import { Card, CardContent } from "@/components/ui/card";
-import { fetchMe, fetchTrends, type TrendsResponse } from "@/lib/api";
+import {
+  fetchAnalyticsDimensions,
+  fetchMe,
+  fetchTrends,
+  type AnalyticsDimensions,
+  type TrendsResponse,
+} from "@/lib/api";
+import { parseFiltersFromObject } from "@/lib/analytics-filters";
 
 import { TrendsView } from "./TrendsView";
 
 export const dynamic = "force-dynamic";
 
-type SearchParams = Promise<{ days?: string }>;
+type SearchParams = Promise<Record<string, string | string[] | undefined>>;
 
 // Trends & Root-Cause — management analytics. Gateway gates the data endpoint
 // to supervisor/compliance/admin; we mirror that with a server redirect so a
@@ -29,12 +36,16 @@ export default async function TrendsPage({
   if (!allowed) redirect("/dashboard");
 
   const sp = await searchParams;
-  const days = sp.days === "7" ? 7 : sp.days === "90" ? 90 : 30;
+  const filters = parseFiltersFromObject(sp);
 
+  let dims: AnalyticsDimensions | null = null;
   let data: TrendsResponse | null = null;
   let error: string | null = null;
   try {
-    data = await fetchTrends(days);
+    [data, dims] = await Promise.all([
+      fetchTrends(filters),
+      fetchAnalyticsDimensions(),
+    ]);
   } catch (e) {
     error = (e as Error).message;
   }
@@ -50,5 +61,12 @@ export default async function TrendsPage({
     );
   }
 
-  return <TrendsView data={data} days={days} canRefresh={canRefresh} />;
+  return (
+    <TrendsView
+      data={data}
+      days={filters.days}
+      canRefresh={canRefresh}
+      dimensions={dims}
+    />
+  );
 }

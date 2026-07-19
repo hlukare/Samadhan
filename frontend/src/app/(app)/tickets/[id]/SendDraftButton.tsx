@@ -18,10 +18,12 @@ import { sendDraftWithToast } from "./actions";
 export function SendDraftButton({
   ticketId,
   alreadySent,
+  fourEyesPending = false,
   className,
 }: {
   ticketId: string;
   alreadySent: boolean;
+  fourEyesPending?: boolean;
   className?: string;
 }) {
   const [markFinal, setMarkFinal] = useState(false);
@@ -42,7 +44,7 @@ export function SendDraftButton({
         disabled={pending}
         onClick={() =>
           startTransition(async () => {
-            const res = await sendDraftWithToast(ticketId, markFinal);
+            const res = await sendDraftWithToast(ticketId, markFinal && !fourEyesPending);
             if (res.ok) {
               toast.success(res.message);
             } else {
@@ -64,15 +66,22 @@ export function SendDraftButton({
           </>
         )}
       </button>
-      <label className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground">
+      <label
+        className={cn(
+          "inline-flex items-center gap-1.5 text-2xs text-muted-foreground",
+          fourEyesPending && "opacity-50",
+        )}
+      >
         <input
           type="checkbox"
-          checked={markFinal}
+          checked={markFinal && !fourEyesPending}
           onChange={(e) => setMarkFinal(e.target.checked)}
-          disabled={pending}
+          disabled={pending || fourEyesPending}
           className="h-3 w-3 rounded border-input"
         />
-        Mark final (resolves ticket)
+        {fourEyesPending
+          ? "Mark final blocked — 4-eyes co-sign pending"
+          : "Mark final (resolves ticket)"}
       </label>
     </div>
   );

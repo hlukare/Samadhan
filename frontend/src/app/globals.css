@@ -70,6 +70,21 @@
     --info:                 217 91%  46%;
     --info-soft:            217 91%  95%;
 
+    /* Chart chrome — gridlines + axes. Kept subtler than --border so the
+       data, not the frame, carries the ink. */
+    --chart-grid:           220 14%  92%;
+    --chart-axis:           220 10%  72%;
+
+    /* Restrained categorical ramp for genuinely-categorical series (channel
+       mix). Cool-leaning + one warm accent — distinguishable without the
+       rainbow that reads as "demo". Status (sentiment, SLA) never uses these;
+       it uses --success/--warning/--destructive. */
+    --cat-1:                217 91%  46%;
+    --cat-2:                190 80%  38%;
+    --cat-3:                256 45%  55%;
+    --cat-4:                28  80%  52%;
+    --cat-5:                215 14%  50%;
+
     --radius:               0.5rem;
   }
 
@@ -120,6 +135,15 @@
 
     --info:                 217 91%  60%;
     --info-soft:            217 70%  16%;
+
+    --chart-grid:           220 18%  17%;
+    --chart-axis:           220 12%  34%;
+
+    --cat-1:                217 91%  62%;
+    --cat-2:                190 75%  50%;
+    --cat-3:                256 60%  70%;
+    --cat-4:                28  85%  60%;
+    --cat-5:                215 16%  62%;
   }
 
   *,

@@ -5,6 +5,7 @@
 import { getServerSession } from "next-auth";
 
 import { authOptions } from "@/lib/auth";
+import { toQuery, type AnalyticsFilters } from "@/lib/analytics-filters";
 
 export type ResolutionClass = "A" | "B" | "C";
 
@@ -15,6 +16,8 @@ export type TicketRow = {
   id: string;
   ticket_no: string;
   status: string;
+  // Design §4: "complaint" (grievance) | "request" (pure query, auto-closed).
+  kind: string;
   category: string | null;
   category_label: string | null;
   resolution_class: ResolutionClass | null;
@@ -23,6 +26,7 @@ export type TicketRow = {
   sentiment: string | null;
   rbi_reportable: boolean;
   opened_at: string;
+  customer_id: string | null;
   customer_phone: string | null;
   customer_tier: CustomerTier | null;
   queue_name: string | null;
@@ -146,6 +150,13 @@ export type DraftReply = {
   model_version: string | null;
   prompt_version: string | null;
   provider: string | null;
+  review?: {
+    grounded: boolean;
+    safe: boolean;
+    resolves: boolean;
+    issues: string[];
+    verdict: "pass" | "revise" | "escalate" | "skipped";
+  } | null;
   citations: DraftCitation[];
 };
 
@@ -158,6 +169,16 @@ export type AnnexureReport = {
   submitted_to_rbi: boolean;
   submitted_at: string | null;
   rbi_acknowledgement_no: string | null;
+};
+
+// Attachment metadata as persisted in channel_touches.attachments (JSONB).
+// Bytes are fetched on demand via /api/attachments?uri=<uri>.
+export type Attachment = {
+  uri: string;
+  content_type?: string | null;
+  size_bytes?: number | null;
+  sha256?: string | null;
+  filename?: string | null;
 };
 
 // M15: channel_touches surfaced on ticket detail for the Conversation tab.
@@ -176,7 +197,8 @@ export type ChannelTouch = {
     | "atm"
     | "sms"
     | "twitter_dm"
-    | "ivr_callback";
+    | "ivr_callback"
+    | "telegram";
   direction: "in" | "out";
   external_message_id: string | null;
   raw_content: string;
@@ -190,7 +212,7 @@ export type ChannelTouch = {
     | "failed"
     | "received"
     | null;
-  attachments?: unknown[] | null;
+  attachments?: Attachment[] | null;
   received_at: string;
   // Set only when this touch arrived on a ticket merged into the one being
   // viewed (dedup unification). Lets the Conversation tab label it.
@@ -226,7 +248,29 @@ export type TicketNote = {
   created_at: string;
 };
 
+// Resolution playbook — the data-driven next-steps checklist for a category.
+export type PlaybookStep = {
+  key: string;
+  label: string;
+  role: string;
+  signal: string;
+  detail: string;
+  done: boolean;
+  done_via?: "auto" | "manual";
+};
+
+export type Playbook = {
+  category: string;
+  resolution_class: string;
+  title: string;
+  steps: PlaybookStep[];
+};
+
 export type TicketDetail = TicketRow & {
+  customer_name: string | null;
+  customer_cif: string | null;
+  key_issues: string[] | null;
+  playbook: Playbook | null;
   sub_category: string | null;
   primary_language: string | null;
   parent_ticket_id: string | null;
@@ -245,6 +289,7 @@ export type TicketDetail = TicketRow & {
   provider: string | null;
   ops_actions: OpsAction[];
   children: TicketLink[];
+  related_tickets: TicketLink[];
   escalations: Escalation[];
   io_reviews: IOReview[];
   channel_touches: ChannelTouch[];
@@ -261,12 +306,33 @@ export type TicketDetail = TicketRow & {
   latest_draft?: DraftReply | null;
   latest_annexure_a?: AnnexureReport | null;
   incident?: Incident | null;
+  four_eyes_pending: boolean;
+  four_eyes_pending_action?: string | null;
 };
 
 
-type TicketListResponse = {
+export type TicketListResponse = {
   tickets: TicketRow[];
   count: number;
+  total: number;
+  page: number;
+  page_size: number;
+};
+
+// Mirrors the gateway's /v1/tickets query params (filter + sort + paginate).
+export type TicketQuery = {
+  page?: number;
+  page_size?: number;
+  sort?: string;
+  dir?: "asc" | "desc";
+  status?: string;
+  class?: string;
+  severity?: string;
+  queue_scope?: string;
+  customer_id?: string;
+  rbi?: boolean;
+  incident?: boolean;
+  search?: string;
 };
 
 function gatewayBase(): string {
@@ -295,13 +361,19 @@ export type HeatmapResponse = {
   hourly: { hour: string; count: number }[];
 };
 
-export async function fetchHeatmap(): Promise<HeatmapResponse> {
+export async function fetchHeatmap(
+  f?: AnalyticsFilters,
+): Promise<HeatmapResponse> {
   const token = await bearer();
   if (!token) throw new Error("unauthenticated");
-  const res = await fetch(`${gatewayBase()}/v1/analytics/heatmap`, {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: "no-store",
-  });
+  const q = f ? toQuery(f) : "";
+  const res = await fetch(
+    `${gatewayBase()}/v1/analytics/heatmap${q ? `?${q}` : ""}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    },
+  );
   if (!res.ok) throw new Error(`heatmap returned ${res.status}`);
   return (await res.json()) as HeatmapResponse;
 }
@@ -330,22 +402,46 @@ export type AgentProductivity = {
   sla_met: number;
   compliance_pct: number;
 };
+export type CSATStats = { count: number; avg_rating: number };
 export type ReportsResponse = {
   generated_at: string;
   window_days: number;
   aging: AgingBucket[];
   sla_compliance: SLACompliance;
   fcr: FCRStats;
+  csat: CSATStats;
   agents: AgentProductivity[];
 };
 
-export async function fetchReports(days = 30): Promise<ReportsResponse> {
-  const token = await bearer();
-  if (!token) throw new Error("unauthenticated");
-  const res = await fetch(`${gatewayBase()}/v1/analytics/reports?days=${days}`, {
-    headers: { Authorization: `Bearer ${token}` },
+export async function submitPublicFeedback(
+  ref: string,
+  phoneLast4: string,
+  rating: number,
+  comment?: string,
+): Promise<void> {
+  const res = await fetch(`${gatewayBase()}/v1/public/complaint-feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ ref, phone_last4: phoneLast4, rating, comment }),
     cache: "no-store",
   });
+  if (res.status === 409) throw new Error("Feedback can be given once your complaint is resolved");
+  if (!res.ok) throw new Error(`feedback returned ${res.status}`);
+}
+
+export async function fetchReports(
+  f?: AnalyticsFilters,
+): Promise<ReportsResponse> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const q = f ? toQuery(f) : "";
+  const res = await fetch(
+    `${gatewayBase()}/v1/analytics/reports${q ? `?${q}` : ""}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    },
+  );
   if (!res.ok) throw new Error(`reports returned ${res.status}`);
   return (await res.json()) as ReportsResponse;
 }
@@ -414,13 +510,19 @@ export type TrendsResponse = {
   clusters: RootCauseCluster[];
 };
 
-export async function fetchTrends(days = 30): Promise<TrendsResponse> {
+export async function fetchTrends(
+  f?: AnalyticsFilters,
+): Promise<TrendsResponse> {
   const token = await bearer();
   if (!token) throw new Error("unauthenticated");
-  const res = await fetch(`${gatewayBase()}/v1/analytics/trends?days=${days}`, {
-    headers: { Authorization: `Bearer ${token}` },
-    cache: "no-store",
-  });
+  const q = f ? toQuery(f) : "";
+  const res = await fetch(
+    `${gatewayBase()}/v1/analytics/trends${q ? `?${q}` : ""}`,
+    {
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    },
+  );
   if (res.status === 403) throw new Error("forbidden");
   if (!res.ok) throw new Error(`trends returned ${res.status}`);
   return (await res.json()) as TrendsResponse;
@@ -547,6 +649,61 @@ export async function sendManualReply(
 
 export async function addTicketNote(ticketID: string, body: string): Promise<void> {
   await postTicketAction(ticketID, "notes", { body });
+}
+
+// Check / uncheck a manual playbook step. Auto-signalled steps derive their
+// state from ticket facts and don't use this.
+export async function checkPlaybookStep(
+  ticketID: string,
+  stepKey: string,
+  done: boolean,
+  note?: string,
+): Promise<void> {
+  await postTicketAction(ticketID, `playbook/${encodeURIComponent(stepKey)}`, {
+    done,
+    note,
+  });
+}
+
+// On-demand AI draft for the reply composer. Proxies to ai-service's drafter
+// via the gateway and returns the text for the agent to edit. Surfaces the
+// gateway's friendly message on error (e.g. no AI context yet).
+export type AIDraft = {
+  body: string;
+  subject: string | null;
+  language: string;
+  confidence: number;
+};
+
+export async function draftReplyWithAI(
+  ticketID: string,
+  instruction?: string,
+): Promise<AIDraft> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/tickets/${encodeURIComponent(ticketID)}/draft-reply`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(instruction ? { instruction } : {}),
+      cache: "no-store",
+    },
+  );
+  if (!res.ok) {
+    let message = `AI draft failed (${res.status})`;
+    try {
+      const err = (await res.json()) as { message?: string };
+      if (err.message) message = err.message;
+    } catch {
+      /* non-JSON error body — keep the status message */
+    }
+    throw new Error(message);
+  }
+  return (await res.json()) as AIDraft;
 }
 
 export async function changeTicketStatus(
@@ -695,12 +852,21 @@ export async function syncRBICMS(submissionID: string): Promise<{ status: string
   return (await res.json()) as { status: string };
 }
 
-export async function fetchTickets(): Promise<TicketListResponse> {
+export async function fetchTickets(
+  query: TicketQuery = {},
+): Promise<TicketListResponse> {
   const token = await bearer();
   if (!token) {
     throw new Error("unauthenticated");
   }
-  const res = await fetch(`${gatewayBase()}/v1/tickets`, {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) {
+    if (v !== undefined && v !== null && v !== "" && v !== false) {
+      qs.set(k, String(v));
+    }
+  }
+  const suffix = qs.toString() ? `?${qs}` : "";
+  const res = await fetch(`${gatewayBase()}/v1/tickets${suffix}`, {
     headers: { Authorization: `Bearer ${token}` },
     cache: "no-store",
   });
@@ -908,6 +1074,8 @@ export type IncidentDetail = IncidentListRow & {
   created_at: string;
   updated_at: string;
   affected_tickets: IncidentTicketRow[];
+  playbook: Playbook | null;
+  group_cosign_status: "none" | "pending" | "approved";
 };
 
 export async function fetchIncidents(
@@ -971,8 +1139,58 @@ export async function resolveIncident(
     },
   );
   if (res.status === 403) throw new Error("Only supervisor/compliance can resolve incidents");
-  if (!res.ok) throw new Error(`resolve incident returned ${res.status}`);
+  if (!res.ok) {
+    // Surface the gateway's reason (e.g. fraud present, or co-sign needed).
+    const msg = await res
+      .json()
+      .then((b) => (b as { message?: string }).message)
+      .catch(() => null);
+    throw new Error(msg || `resolve incident returned ${res.status}`);
+  }
   return (await res.json()) as ResolveIncidentResult;
+}
+
+// Raise (and, for supervisor/compliance, self-approve) the bulk_group_reply
+// co-sign that gates incident bulk-resolve. Returns the resulting status.
+export async function requestGroupCosign(
+  incidentID: string,
+  approve = false,
+  detail?: string,
+): Promise<{ id: string; status: string }> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/incidents/${encodeURIComponent(incidentID)}/four-eyes`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ approve, detail }),
+      cache: "no-store",
+    },
+  );
+  if (res.status === 403) throw new Error("You don't have permission to co-sign");
+  if (!res.ok) throw new Error(`co-sign returned ${res.status}`);
+  return (await res.json()) as { id: string; status: string };
+}
+
+// Manually move an incident through its lifecycle (supervisor/compliance only).
+export async function changeIncidentStatus(
+  incidentID: string,
+  status: string,
+): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/incidents/${encodeURIComponent(incidentID)}/status`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ status }),
+      cache: "no-store",
+    },
+  );
+  if (res.status === 403) throw new Error("Only supervisor/compliance can change incident status");
+  if (!res.ok) throw new Error(`incident status returned ${res.status}`);
 }
 
 export type AuditPageRow = {
@@ -1031,6 +1249,130 @@ export type IOReviewListResponse = {
   reviews: IOReviewQueueRow[];
   count: number;
 };
+
+export type PublicComplaintStatus = {
+  ticket_no: string;
+  status: string;
+  opened_at: string;
+  resolved_at: string | null;
+  resolution_deadline: string | null;
+  rbi_reportable: boolean;
+};
+
+// Unauthenticated — used by the public /status page. Deliberately does NOT
+// attach a bearer token. Returns null when nothing matches (generic 404).
+export async function fetchPublicComplaintStatus(
+  ref: string,
+  phoneLast4: string,
+): Promise<PublicComplaintStatus | null> {
+  const url = new URL(`${gatewayBase()}/v1/public/complaint-status`);
+  url.searchParams.set("ref", ref);
+  url.searchParams.set("phone_last4", phoneLast4);
+  const res = await fetch(url.toString(), { cache: "no-store" });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`status lookup returned ${res.status}`);
+  return (await res.json()) as PublicComplaintStatus;
+}
+
+export type BulkStatusResult = {
+  updated: string[];
+  blocked: string[];
+  failed: string[];
+};
+
+export async function bulkChangeStatus(
+  ticketIds: string[],
+  status: string,
+  reason?: string,
+): Promise<BulkStatusResult> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/tickets/bulk-status`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ ticket_ids: ticketIds, status, reason }),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`bulk-status returned ${res.status}`);
+  return (await res.json()) as BulkStatusResult;
+}
+
+export type ModelInventoryRow = {
+  component: "triage" | "agent" | "draft";
+  model_name: string;
+  model_version: string;
+  prompt_version: string;
+  provider: string;
+  usage_count: number;
+};
+
+export type AIGovernance = {
+  models: ModelInventoryRow[];
+  learning: {
+    total_drafts: number;
+    edited_drafts: number;
+    edit_rate: number;
+    by_kind: { edit_kind: string; count: number }[];
+  };
+};
+
+export async function fetchAIGovernance(): Promise<AIGovernance> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/compliance/ai-governance`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`ai-governance returned ${res.status}`);
+  return (await res.json()) as AIGovernance;
+}
+
+export type ReplyTemplate = {
+  id: string;
+  title: string;
+  category: string | null;
+  language: string;
+  body: string;
+};
+
+export async function fetchReplyTemplates(category?: string): Promise<ReplyTemplate[]> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const url = new URL(`${gatewayBase()}/v1/reply-templates`);
+  if (category) url.searchParams.set("category", category);
+  const res = await fetch(url.toString(), {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`reply-templates returned ${res.status}`);
+  const data = (await res.json()) as { templates: ReplyTemplate[] };
+  return data.templates ?? [];
+}
+
+export async function decideIOReview(
+  reviewID: string,
+  decision: "upheld" | "reversed" | "partially_reversed",
+  opts?: { rationale?: string; notifyCustomer?: boolean },
+): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/compliance/io-reviews/${encodeURIComponent(reviewID)}/decision`,
+    {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        decision,
+        rationale: opts?.rationale,
+        notify_customer: opts?.notifyCustomer,
+      }),
+      cache: "no-store",
+    },
+  );
+  if (res.status === 409) throw new Error("Review not found or already decided");
+  if (res.status === 403) throw new Error("Only compliance can record an IO decision");
+  if (!res.ok) throw new Error(`io decision returned ${res.status}`);
+}
 
 export async function fetchIOReviews(
   decision?: string,
@@ -1112,6 +1454,34 @@ export async function downloadAnnexure(reportId: string): Promise<{
   const disp = res.headers.get("content-disposition") ?? "";
   const match = /filename="([^"]+)"/.exec(disp);
   const filename = match ? match[1] : `annexure-a-${reportId}.pdf`;
+  return { bytes, contentType, filename };
+}
+
+// Attachment viewer — pulls a complaint attachment through the gateway with
+// the session's bearer token. Mirrors downloadAnnexure; the /api/attachments
+// route handler re-streams the bytes to the browser.
+export async function downloadAttachment(uri: string): Promise<{
+  bytes: ArrayBuffer;
+  contentType: string;
+  filename: string;
+}> {
+  const token = await bearer();
+  if (!token) {
+    throw new Error("unauthenticated");
+  }
+  const res = await fetch(
+    `${gatewayBase()}/v1/attachments/download?uri=${encodeURIComponent(uri)}`,
+    { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+  );
+  if (!res.ok) {
+    throw new Error(`attachment download returned ${res.status}`);
+  }
+  const bytes = await res.arrayBuffer();
+  const contentType =
+    res.headers.get("content-type") ?? "application/octet-stream";
+  const disp = res.headers.get("content-disposition") ?? "";
+  const match = /filename="([^"]+)"/.exec(disp);
+  const filename = match ? match[1] : "attachment";
   return { bytes, contentType, filename };
 }
 
@@ -1269,3 +1639,365 @@ export async function requestErasure(customerId: string): Promise<void> {
     throw new Error(`erasure-request returned ${res.status}`);
   }
 }
+
+// ----- Admin: demo-customer setup ------------------------------------------
+// Enter the real people a live demo runs on (named, non-stub customers wired
+// to their phone/email). Admin-gated end to end; snapshot to a seed file with
+// `make export-customers`.
+
+export type AdminBranch = {
+  id: string;
+  code: string;
+  name: string;
+  city: string;
+  state: string;
+};
+
+export type DemoIdentity = { type: "phone" | "email"; value: string };
+// Slice 3: operator-entered demo account → mock_accounts (balance in rupees).
+export type DemoAccount = { account_number: string; account_type: string; balance_rupees: number };
+
+export type DemoCustomer = {
+  id: string;
+  cif: string;
+  name: string;
+  tier: CustomerTier;
+  home_branch_code: string | null;
+  home_branch_name: string | null;
+  home_city: string | null;
+  identities: DemoIdentity[];
+  accounts: DemoAccount[];
+};
+
+export type DemoCustomerRequest = {
+  cif?: string;
+  name: string;
+  tier: CustomerTier;
+  home_branch_code: string;
+  identities: DemoIdentity[];
+  accounts: DemoAccount[];
+};
+
+export async function fetchAdminBranches(): Promise<AdminBranch[]> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/branches`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`admin/branches returned ${res.status}`);
+  return ((await res.json()).branches ?? []) as AdminBranch[];
+}
+
+export async function fetchDemoCustomers(): Promise<DemoCustomer[]> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/customers`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`admin/customers returned ${res.status}`);
+  return ((await res.json()).customers ?? []) as DemoCustomer[];
+}
+
+// errorDetail pulls the gateway's structured error_code onto a thrown message
+// so the form can surface "cif_taken", "invalid_branch", etc.
+async function errorDetail(res: Response, fallback: string): Promise<string> {
+  let detail = `${fallback} returned ${res.status}`;
+  try {
+    const body = await res.json();
+    if (body?.error_code) detail += ` (${body.error_code})`;
+  } catch {
+    /* non-json body */
+  }
+  return detail;
+}
+
+export async function createDemoCustomer(
+  req: DemoCustomerRequest,
+): Promise<{ id: string; cif: string }> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/customers`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(req),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/customers"));
+  return (await res.json()) as { id: string; cif: string };
+}
+
+export async function updateDemoCustomer(
+  id: string,
+  req: DemoCustomerRequest,
+): Promise<{ id: string }> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/admin/customers/${encodeURIComponent(id)}`,
+    {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(req),
+      cache: "no-store",
+    },
+  );
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/customers"));
+  return (await res.json()) as { id: string };
+}
+
+export async function deleteDemoCustomer(id: string): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/admin/customers/${encodeURIComponent(id)}`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${token}` },
+      cache: "no-store",
+    },
+  );
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/customers"));
+}
+
+// ----- Admin user management -----------------------------------------------
+
+export type AdminUser = {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  status: string;
+  last_login_at: string | null;
+  roles: string[];
+};
+
+export type CreateUserRequest = {
+  email: string;
+  display_name: string;
+  role: Role;
+  password: string;
+  // Agent-only placement (server ignores for other roles). Defaults applied
+  // server-side; the form ships them pre-filled.
+  queues?: string[]; // agent_queues.id
+  skill_level?: number; // 1..5
+  presence_status?: "available" | "busy" | "away" | "offline";
+  capacity?: number;
+};
+
+export async function fetchUsers(): Promise<AdminUser[]> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/users`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`admin/users returned ${res.status}`);
+  return ((await res.json()).users ?? []) as AdminUser[];
+}
+
+export type AuthEvent = {
+  id: string;
+  at: string;
+  type: string;
+  success: boolean;
+  username: string;
+  display_name: string;
+  ip: string;
+  user_agent: string;
+  failure_reason: string;
+};
+
+export async function fetchAuthEvents(limit = 100): Promise<AuthEvent[]> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/auth-events?limit=${limit}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`auth-events returned ${res.status}`);
+  return ((await res.json()).auth_events ?? []) as AuthEvent[];
+}
+
+export async function createUser(
+  req: CreateUserRequest,
+): Promise<{ id: string; username: string; role: string }> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/users`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(req),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/users"));
+  return (await res.json()) as { id: string; username: string; role: string };
+}
+
+export async function deleteUser(id: string): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/users/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/users"));
+}
+
+export async function setUserStatus(
+  id: string,
+  status: "active" | "disabled",
+): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/users/${encodeURIComponent(id)}/status`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ status }),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/users"));
+}
+
+export async function changeUserPassword(id: string, password: string): Promise<void> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}/v1/admin/users/${encodeURIComponent(id)}/password`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ password }),
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(await errorDetail(res, "admin/users"));
+}
+
+// ----- Analytics BI layer (filter / drill / export) ------------------------
+
+export type DimOption = { value: string; label: string; group?: string };
+export type AnalyticsDimensions = {
+  states: DimOption[];
+  cities: DimOption[];
+  branches: DimOption[];
+  categories: DimOption[];
+  channels: DimOption[];
+  severities: DimOption[];
+  tiers: DimOption[];
+  agents: DimOption[];
+};
+
+export type ScopeKPIs = {
+  generated_at: string;
+  window_days: number;
+  total: number;
+  resolved: number;
+  customers: number;
+  breached_pct: number;
+  negative_pct: number;
+  avg_resolution_hours: number;
+  wealth_vip: number;
+};
+
+export type BreakdownRow = { key: string; label: string; count: number };
+export type BreakdownResponse = {
+  generated_at: string;
+  group_by: string;
+  window_days: number;
+  total: number;
+  rows: BreakdownRow[];
+};
+
+async function analyticsGet<T>(path: string): Promise<T> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(`${gatewayBase()}${path}`, {
+    headers: { Authorization: `Bearer ${token}` },
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`${path} returned ${res.status}`);
+  return (await res.json()) as T;
+}
+
+export function fetchAnalyticsDimensions(): Promise<AnalyticsDimensions> {
+  return analyticsGet<AnalyticsDimensions>("/v1/analytics/dimensions");
+}
+
+// Typeahead customer search (name or CIF). Server-side; reached from the
+// browser via the /api/analytics/customers proxy route.
+export function searchCustomers(q: string): Promise<DimOption[]> {
+  return analyticsGet<DimOption[]>(
+    `/v1/analytics/customers/search?q=${encodeURIComponent(q)}`,
+  );
+}
+
+export function fetchScopeKPIs(f: AnalyticsFilters): Promise<ScopeKPIs> {
+  return analyticsGet<ScopeKPIs>(`/v1/analytics/scope?${toQuery(f)}`);
+}
+
+export function fetchBreakdown(
+  f: AnalyticsFilters,
+  groupBy: string,
+): Promise<BreakdownResponse> {
+  const q = toQuery(f);
+  return analyticsGet<BreakdownResponse>(
+    `/v1/analytics/breakdown?group_by=${encodeURIComponent(groupBy)}${q ? `&${q}` : ""}`,
+  );
+}
+
+export type ScopeTicket = {
+  ticket_no: string;
+  opened_at: string;
+  resolved_at: string;
+  category: string;
+  severity: string;
+  status: string;
+  channel: string;
+  sentiment: string;
+  description: string;
+};
+export type ScopeTicketsResponse = {
+  generated_at: string;
+  customer_name: string;
+  rows: ScopeTicket[];
+};
+
+export function fetchScopeTickets(
+  f: AnalyticsFilters,
+): Promise<ScopeTicketsResponse> {
+  return analyticsGet<ScopeTicketsResponse>(`/v1/analytics/tickets?${toQuery(f)}`);
+}
+
+// Streams the filtered CSV from the gateway (server-side, with the session
+// token). Used by the /api/analytics/export route handler — the browser can't
+// reach the gateway directly and we must not leak the Dex JWT client-side.
+export async function downloadAnalyticsCSV(
+  query: string,
+): Promise<{ bytes: ArrayBuffer; filename: string }> {
+  const token = await bearer();
+  if (!token) throw new Error("unauthenticated");
+  const res = await fetch(
+    `${gatewayBase()}/v1/analytics/export.csv${query ? `?${query}` : ""}`,
+    { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" },
+  );
+  if (!res.ok) throw new Error(`export returned ${res.status}`);
+  const cd = res.headers.get("content-disposition") ?? "";
+  const filename = cd.match(/filename="(.+?)"/)?.[1] ?? "samadhan-complaints.csv";
+  return { bytes: await res.arrayBuffer(), filename };
+}
+

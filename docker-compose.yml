@@ -79,8 +79,10 @@ services:
           complaints.raw.v1 \
           complaints.identified.v1 \
           complaints.unified.v1 \
+          complaints.classified.v1 \
           complaints.triaged.v1 \
           replies.ready.v1 \
+          conversation.reply.ready.v1 \
           replies.sent.v1 \
           tickets.assigned.v1 \
           tickets.escalated.v1 \
@@ -170,6 +172,11 @@ services:
     container_name: samadhan-dex
     restart: unless-stopped
     command: ["dex", "serve", "/etc/dex/config.yaml"]
+    environment:
+      # Optional MFA via upstream OIDC IdP — see ops/dex/config.yaml connector block.
+      AUTH0_ISSUER: ${AUTH0_ISSUER:-}
+      AUTH0_CLIENT_ID: ${AUTH0_CLIENT_ID:-}
+      AUTH0_CLIENT_SECRET: ${AUTH0_CLIENT_SECRET:-}
     volumes:
       - ./ops/dex/config.yaml:/etc/dex/config.yaml:ro
     ports:
@@ -192,6 +199,7 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
     depends_on:
       postgres:
@@ -211,6 +219,7 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
     depends_on:
       postgres:
@@ -256,6 +265,7 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       CLUSTER_TICK_INTERVAL_SECONDS: ${CLUSTER_TICK_INTERVAL_SECONDS:-30}
       CLUSTER_WINDOW_MINUTES: ${CLUSTER_WINDOW_MINUTES:-10}
@@ -283,6 +293,7 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       SCHED_TICK_INTERVAL_SECONDS: ${SCHED_TICK_INTERVAL_SECONDS:-30}
       CLASS_C_UNPICKED_MINUTES: ${CLASS_C_UNPICKED_MINUTES:-15}
       # Default 7 days (Ops Spec §10). Lower it for a live auto-close demo.
@@ -307,6 +318,7 @@ services:
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       LEGAL_HOLD_DAYS: ${LEGAL_HOLD_DAYS:-0}
       BATCH_LIMIT: ${BATCH_LIMIT:-100}
       # P1b: after the Postgres wipe, the job deletes MinIO attachment blobs
@@ -336,6 +348,7 @@ services:
       WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
       # M3: idempotency log + shadow for dropped events
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       # M20 spam rate-cap (Redis token bucket).
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
@@ -378,6 +391,7 @@ services:
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       EMAIL_WEBHOOK_SECRET: ${EMAIL_WEBHOOK_SECRET:-}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       # M20 spam rate-cap + RFC 3834 auto-reply gate.
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
@@ -393,8 +407,56 @@ services:
       ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
       ATTACHMENT_MAX_TOTAL_BYTES: ${ATTACHMENT_MAX_TOTAL_BYTES:-26214400}
       ATTACHMENT_WHITELIST_CONTENT_TYPES: ${ATTACHMENT_WHITELIST_CONTENT_TYPES:-text/plain,image/jpeg,image/png,application/pdf,audio/mpeg,audio/wav,audio/ogg,audio/mp4}
+      # Optional real-mailbox poller. Set IMAP_HOST to enable (e.g. a free
+      # Gmail with an app password); leave empty to stay webhook-only.
+      IMAP_HOST: ${IMAP_HOST:-}
+      IMAP_USER: ${IMAP_USER:-}
+      IMAP_PASS: ${IMAP_PASS:-}
+      IMAP_POLL_SECONDS: ${IMAP_POLL_SECONDS:-15}
     ports:
       - "8082:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  ingestion-telegram:
+    # Real Telegram ingestion via Bot API long-poll (no public URL needed).
+    # Enabled only when TELEGRAM_BOT_TOKEN is set.
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        SERVICE: ingestion-telegram
+    image: samadhan/ingestion-telegram:dev
+    container_name: samadhan-ingestion-telegram
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      KAFKA_BROKERS: ${KAFKA_BROKERS}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
+      SPAM_BURST_WINDOW_SECONDS: ${SPAM_BURST_WINDOW_SECONDS:-60}
+      SPAM_SUSTAINED_LIMIT: ${SPAM_SUSTAINED_LIMIT:-100}
+      SPAM_SUSTAINED_WINDOW_SECONDS: ${SPAM_SUSTAINED_WINDOW_SECONDS:-3600}
+      MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY}
+      MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
+      CLAMD_ADDR: ${CLAMD_ADDR:-clamav:3310}
+      ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
+      ATTACHMENT_MAX_TOTAL_BYTES: ${ATTACHMENT_MAX_TOTAL_BYTES:-26214400}
+      ATTACHMENT_WHITELIST_CONTENT_TYPES: ${ATTACHMENT_WHITELIST_CONTENT_TYPES:-text/plain,image/jpeg,image/png,application/pdf,audio/mpeg,audio/wav,audio/ogg,audio/mp4}
+    ports:
+      - "${TELEGRAM_HOST_PORT:-8087}:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -442,14 +504,27 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       SMTP_ADDR: ${SMTP_ADDR:-mailpit:1025}
       SMTP_FROM: ${SMTP_FROM:-complaints@samadhan.in}
+      # Set SMTP_USER (+ SMTP_PASS) to send via a real relay (Gmail, SES,
+      # Mailgun): the adapter then negotiates STARTTLS + PLAIN auth. Leave
+      # empty for the Mailpit dev path (no TLS/auth).
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
       TENANT_ID: ${TENANT_ID:-ubi}
+      # Shared secret the gateway must present on POST /v1/internal/dispatch.
+      # Must match the gateway's value. This endpoint can resolve tickets, so
+      # it is the trust boundary — never leave it unauthenticated in deploy.
+      INTERNAL_DISPATCH_TOKEN: ${INTERNAL_DISPATCH_TOKEN:-dev-internal-dispatch-secret}
       # Real WhatsApp Cloud API outbound. When both are set the dispatcher
       # sends via Meta's Graph API; otherwise it falls back to the stub.
       WHATSAPP_ACCESS_TOKEN: ${WHATSAPP_ACCESS_TOKEN:-}
       WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
       WHATSAPP_GRAPH_VERSION: ${WHATSAPP_GRAPH_VERSION:-v21.0}
+      # Real Telegram outbound (sendMessage). Set to enable; same token as
+      # the ingestion-telegram service.
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     ports:
       - "${DISPATCHER_HOST_PORT:-8084}:8080"
     depends_on:
@@ -475,6 +550,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       # P1b: staged attachments are promoted from MinIO _staging into the
       # canonical attachments/<channel>/... path after passing clamd + policy.
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
@@ -510,6 +586,7 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-info}
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       TWITTER_APP_SECRET: ${TWITTER_APP_SECRET:-}
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       SPAM_BURST_LIMIT: ${SPAM_BURST_LIMIT:-5}
@@ -541,6 +618,7 @@ services:
       KAFKA_BROKERS: ${KAFKA_BROKERS}
       RBI_CMS_RELAY_SECRET: ${RBI_CMS_RELAY_SECRET:-}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
     ports:
       - "8083:8080"
     depends_on:
@@ -563,8 +641,12 @@ services:
       DEX_ISSUER_URL: ${DEX_ISSUER_URL}
       JWT_AUDIENCE: ${JWT_AUDIENCE}
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       # M18 HITL send: gateway proxies POST /v1/tickets/{id}/send-draft here.
       DISPATCHER_URL: ${DISPATCHER_URL:-http://notification-dispatcher:8080/v1/internal/dispatch}
+      # Shared secret for the dispatcher's internal endpoint — must match the
+      # notification-dispatcher's INTERNAL_DISPATCH_TOKEN.
+      INTERNAL_DISPATCH_TOKEN: ${INTERNAL_DISPATCH_TOKEN:-dev-internal-dispatch-secret}
       # M20 walk-in intake: gateway proxies POST /v1/walk-in/intake here.
       BRANCH_INGEST_URL: ${BRANCH_INGEST_URL:-http://ingestion-branch:8080/branch/walk-in}
       # RBI CMS two-way: gateway submits Annexure-A + syncs status here.
@@ -576,6 +658,13 @@ services:
       MINIO_BUCKET: ${MINIO_BUCKET:-samadhan}
       ATTACHMENT_MAX_BYTES: ${ATTACHMENT_MAX_BYTES:-10485760}
       TENANT_ID: ${TENANT_ID:-ubi}
+      # Admin "create user" screen: provisions the Auth0 login via the
+      # Management API. Reuses AUTH0_ISSUER (the tenant); the M2M app creds
+      # are separate. Unset → POST /v1/admin/users returns 503, list still works.
+      AUTH0_ISSUER: ${AUTH0_ISSUER:-}
+      AUTH0_MGMT_CLIENT_ID: ${AUTH0_MGMT_CLIENT_ID:-}
+      AUTH0_MGMT_CLIENT_SECRET: ${AUTH0_MGMT_CLIENT_SECRET:-}
+      AUTH0_DB_CONNECTION: ${AUTH0_DB_CONNECTION:-Username-Password-Authentication}
     ports:
       - "8080:8080"
     depends_on:
@@ -641,6 +730,7 @@ services:
       ENABLE_QDRANT_INDEXING: ${ENABLE_QDRANT_INDEXING:-true}
       # M7: only the rag indexer touches Postgres; runtime /v1/rag/search is DB-free.
       POSTGRES_DSN: postgresql://${POSTGRES_USER:-samadhan}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-samadhan}?sslmode=disable
+      DB_ENC_KEY: ${DB_ENC_KEY:?DB_ENC_KEY must be set}
       # M10: Annexure-A PDFs are uploaded to MinIO.
       MINIO_ENDPOINT: ${MINIO_ENDPOINT:-minio:9000}
       MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY}
@@ -687,6 +777,11 @@ services:
       DEX_ISSUER_URL: ${DEX_ISSUER_URL}
       DEX_CLIENT_ID: ${DEX_CLIENT_ID:-samadhan-dashboard}
       DEX_CLIENT_SECRET: ${DEX_CLIENT_SECRET:-samadhan-dashboard-secret-change-in-prod}
+      # Federated logout: bounce through Auth0's logout so the upstream SSO
+      # session is cleared (not just the local NextAuth cookie). Unset → logout
+      # just returns to /login. AUTH0_CLIENT_ID is the Dex connector's client.
+      AUTH0_ISSUER: ${AUTH0_ISSUER:-}
+      AUTH0_CLIENT_ID: ${AUTH0_CLIENT_ID:-}
       # Server-side: Next.js inside Docker resolves the gateway by service name.
       API_BASE_URL: ${API_BASE_URL:-http://gateway:8080}
       # Browser-side: same URL but reachable from the host.

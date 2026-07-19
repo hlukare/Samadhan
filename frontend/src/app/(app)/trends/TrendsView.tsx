@@ -1,3 +1,5 @@
+"use client";
+
 import Link from "next/link";
 import {
   AlertOctagon,
@@ -10,10 +12,15 @@ import {
   Users,
 } from "lucide-react";
 
-import { Sparkline } from "@/components/dashboard/Sparkline";
+import { AnalyticsFilterBar } from "@/components/analytics/FilterBar";
+import { KpiTile, Panel } from "@/components/analytics/primitives";
+import { StackedBars, TimeSeriesChart } from "@/components/charts/charts";
+import { C } from "@/components/charts/theme";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
+import { pivotChannels } from "@/lib/channels";
 import type {
+  AnalyticsDimensions,
   CategoryMover,
   ChannelPoint,
   RootCauseCluster,
@@ -26,41 +33,20 @@ import { cn } from "@/lib/utils";
 
 import { RefreshButton } from "./RefreshButton";
 
-const WINDOWS = [
-  { days: 7, label: "7 days" },
-  { days: 30, label: "30 days" },
-  { days: 90, label: "90 days" },
-];
-
-// Channel → colour (inline, like the heatmap cells — finite vocabulary).
-const CHANNEL_COLORS: Record<string, string> = {
-  whatsapp: "#22c55e",
-  email: "#6366f1",
-  ivr: "#f59e0b",
-  ivr_callback: "#f97316",
-  rbi_cms: "#ef4444",
-  twitter: "#0ea5e9",
-  twitter_dm: "#38bdf8",
-  branch: "#10b981",
-  letter: "#a855f7",
-  internet_banking: "#3b82f6",
-  mobile_app: "#14b8a6",
-  atm: "#eab308",
-  sms: "#8b5cf6",
-  unknown: "#9ca3af",
-};
-
 export function TrendsView({
   data,
   days,
   canRefresh,
+  dimensions,
 }: {
   data: TrendsResponse;
   days: number;
   canRefresh: boolean;
+  dimensions?: AnalyticsDimensions | null;
 }) {
   return (
     <div className="space-y-6">
+      {dimensions ? <AnalyticsFilterBar dimensions={dimensions} /> : null}
       <header className="flex flex-wrap items-baseline justify-between gap-3">
         <div className="space-y-1">
           <h1 className="text-xl font-semibold tracking-tight text-foreground">
@@ -71,7 +57,6 @@ export function TrendsView({
             clusters of them.
           </p>
         </div>
-        <WindowSelector days={days} />
       </header>
 
       <SummaryTiles summary={data.summary} volume={data.volume} />
@@ -91,30 +76,6 @@ export function TrendsView({
   );
 }
 
-// ===== Window selector =====================================================
-
-function WindowSelector({ days }: { days: number }) {
-  return (
-    <div className="inline-flex overflow-hidden rounded-md border border-input">
-      {WINDOWS.map((w, i) => (
-        <Link
-          key={w.days}
-          href={`/trends?days=${w.days}`}
-          className={cn(
-            "px-3 py-1.5 text-xs transition-colors",
-            i > 0 && "border-l border-input",
-            w.days === days
-              ? "bg-surface-muted font-medium text-foreground"
-              : "bg-background text-muted-foreground hover:text-foreground",
-          )}
-        >
-          {w.label}
-        </Link>
-      ))}
-    </div>
-  );
-}
-
 // ===== Summary tiles =======================================================
 
 function SummaryTiles({
@@ -127,133 +88,60 @@ function SummaryTiles({
   const spark = volume.map((v) => v.count);
   return (
     <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-      <Tile
+      <KpiTile
         label="Complaint volume"
-        value={String(Math.round(summary.volume.current))}
+        value={Math.round(summary.volume.current)}
         delta={summary.volume.current - summary.volume.prior}
-        unit=""
         higherIsBad
+        tone="primary"
+        hint="vs prior period"
         spark={spark}
       />
-      <Tile
+      <KpiTile
         label="SLA breach rate"
         value={fmtPct(summary.breach_pct.current)}
-        delta={summary.breach_pct.current - summary.breach_pct.prior}
-        unit="pp"
+        delta={round1(summary.breach_pct.current - summary.breach_pct.prior)}
+        deltaUnit="pp"
         higherIsBad
+        hint="vs prior period"
       />
-      <Tile
+      <KpiTile
         label="Negative sentiment"
         value={fmtPct(summary.negative_pct.current)}
-        delta={summary.negative_pct.current - summary.negative_pct.prior}
-        unit="pp"
+        delta={round1(summary.negative_pct.current - summary.negative_pct.prior)}
+        deltaUnit="pp"
         higherIsBad
+        hint="vs prior period"
       />
-      <Tile
+      <KpiTile
         label="Auto-resolution rate"
         value={fmtPct(summary.auto_resolve_pct.current)}
-        delta={summary.auto_resolve_pct.current - summary.auto_resolve_pct.prior}
-        unit="pp"
+        delta={round1(summary.auto_resolve_pct.current - summary.auto_resolve_pct.prior)}
+        deltaUnit="pp"
         higherIsBad={false}
+        hint="vs prior period"
       />
     </section>
-  );
-}
-
-function Tile({
-  label,
-  value,
-  delta,
-  unit,
-  higherIsBad,
-  spark,
-}: {
-  label: string;
-  value: string;
-  delta: number;
-  unit: string;
-  higherIsBad: boolean;
-  spark?: number[];
-}) {
-  return (
-    <Card className="overflow-hidden">
-      <CardContent className="p-5">
-        <span className="text-2xs font-medium uppercase tracking-wider text-muted-foreground">
-          {label}
-        </span>
-        <div className="mt-2 flex items-baseline gap-2">
-          <span className="text-3xl font-semibold tabular-nums tracking-tight text-foreground">
-            {value}
-          </span>
-          <DeltaPill delta={delta} unit={unit} higherIsBad={higherIsBad} />
-        </div>
-        <p className="mt-1 text-2xs text-muted-foreground">vs prior period</p>
-        {spark && spark.length > 1 ? (
-          <div className="mt-3 -mx-1 h-8">
-            <Sparkline values={spark} className="block h-8 w-full" />
-          </div>
-        ) : null}
-      </CardContent>
-    </Card>
-  );
-}
-
-function DeltaPill({
-  delta,
-  unit,
-  higherIsBad,
-}: {
-  delta: number;
-  unit: string;
-  higherIsBad: boolean;
-}) {
-  const rounded = Math.round(delta * 10) / 10;
-  if (rounded === 0) {
-    return <span className="text-2xs text-muted-foreground">no change</span>;
-  }
-  const up = rounded > 0;
-  const bad = higherIsBad ? up : !up;
-  const Icon = up ? ArrowUpRight : ArrowDownRight;
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-0.5 rounded-sm px-1 py-0.5 font-mono text-2xs",
-        bad ? "bg-brand-soft text-destructive" : "bg-success-soft text-success",
-      )}
-    >
-      <Icon className="h-3 w-3" />
-      {up ? "+" : ""}
-      {rounded}
-      {unit}
-    </span>
   );
 }
 
 // ===== Volume over time ====================================================
 
 function VolumeCard({ volume, bucket }: { volume: TrendPoint[]; bucket: string }) {
-  const max = Math.max(1, ...volume.map((v) => v.count));
+  const avg =
+    volume.length > 0
+      ? Math.round(volume.reduce((s, v) => s + v.count, 0) / volume.length)
+      : 0;
   return (
-    <ChartCard title="Complaint volume" subtitle={`per ${bucket}`}>
-      {volume.length === 0 ? (
-        <Empty />
-      ) : (
-        <div className="flex items-end gap-1" style={{ height: 120 }}>
-          {volume.map((v) => (
-            <div key={v.bucket} className="flex flex-1 flex-col items-center gap-1">
-              <div
-                className="w-full rounded-t bg-primary"
-                style={{ height: `${(v.count / max) * 96}px` }}
-                title={`${v.bucket}: ${v.count}`}
-              />
-              <span className="text-[9px] text-muted-foreground">
-                {shortBucket(v.bucket)}
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-    </ChartCard>
+    <Panel title="Complaint volume" subtitle={`per ${bucket}`}>
+      <TimeSeriesChart
+        data={volume}
+        xKey="bucket"
+        xFmt={shortBucket}
+        series={[{ key: "count", label: "Complaints", color: C.primary, kind: "area" }]}
+        refLines={volume.length > 1 ? [{ y: avg, label: `avg ${avg}`, color: C.axis }] : []}
+      />
+    </Panel>
   );
 }
 
@@ -262,7 +150,7 @@ function VolumeCard({ volume, bucket }: { volume: TrendPoint[]; bucket: string }
 function CategoryMoversCard({ movers }: { movers: CategoryMover[] }) {
   const max = Math.max(1, ...movers.map((m) => m.curr));
   return (
-    <ChartCard title="Category top-movers" subtitle="biggest shifts vs prior period">
+    <Panel title="Category top-movers" subtitle="biggest shifts vs prior period">
       {movers.length === 0 ? (
         <Empty />
       ) : (
@@ -286,7 +174,7 @@ function CategoryMoversCard({ movers }: { movers: CategoryMover[] }) {
           ))}
         </ul>
       )}
-    </ChartCard>
+    </Panel>
   );
 }
 
@@ -314,154 +202,53 @@ function MoverBadge({ pct, prev }: { pct: number; prev: number }) {
 // ===== Sentiment trend =====================================================
 
 function SentimentCard({ points }: { points: SentimentPoint[] }) {
-  const max = Math.max(
-    1,
-    ...points.map((p) => p.negative + p.neutral + p.positive),
-  );
   return (
-    <ChartCard title="Sentiment trend" subtitle="negative / neutral / positive">
-      {points.length === 0 ? (
-        <Empty />
-      ) : (
-        <>
-          <div className="flex items-end gap-1" style={{ height: 120 }}>
-            {points.map((p) => {
-              const total = p.negative + p.neutral + p.positive;
-              return (
-                <div
-                  key={p.bucket}
-                  className="flex flex-1 flex-col items-center gap-1"
-                  title={`${p.bucket} · ${p.negative} neg / ${p.neutral} neu / ${p.positive} pos`}
-                >
-                  <div
-                    className="flex w-full flex-col-reverse overflow-hidden rounded-t"
-                    style={{ height: `${(total / max) * 96}px` }}
-                  >
-                    <div className="bg-destructive" style={{ flexGrow: p.negative }} />
-                    <div className="bg-muted-foreground/40" style={{ flexGrow: p.neutral }} />
-                    <div className="bg-success" style={{ flexGrow: p.positive }} />
-                  </div>
-                  <span className="text-[9px] text-muted-foreground">
-                    {shortBucket(p.bucket)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          <Legend
-            items={[
-              { label: "negative", className: "bg-destructive" },
-              { label: "neutral", className: "bg-muted-foreground/40" },
-              { label: "positive", className: "bg-success" },
-            ]}
-          />
-        </>
-      )}
-    </ChartCard>
+    <Panel title="Sentiment trend" subtitle="negative / neutral / positive">
+      <StackedBars
+        data={points}
+        xKey="bucket"
+        xFmt={shortBucket}
+        series={[
+          { key: "negative", label: "negative", color: C.destructive },
+          { key: "neutral", label: "neutral", color: C.neutral },
+          { key: "positive", label: "positive", color: C.success },
+        ]}
+      />
+    </Panel>
   );
 }
 
 // ===== SLA breach-rate trend ===============================================
 
 function SLACard({ points }: { points: SLAPoint[] }) {
+  const rows = points.map((p) => ({
+    bucket: p.bucket,
+    rate: p.total > 0 ? Math.round((p.breached / p.total) * 1000) / 10 : 0,
+  }));
   return (
-    <ChartCard title="SLA breach rate" subtitle="share of SLA-bound tickets breached">
-      {points.length === 0 ? (
-        <Empty />
-      ) : (
-        <div className="flex items-end gap-1" style={{ height: 120 }}>
-          {points.map((p) => {
-            const rate = p.total > 0 ? (p.breached / p.total) * 100 : 0;
-            const tone =
-              rate >= 20 ? "bg-destructive" : rate >= 5 ? "bg-warning" : "bg-success";
-            return (
-              <div key={p.bucket} className="flex flex-1 flex-col items-center gap-1">
-                <div
-                  className={cn("w-full rounded-t", tone)}
-                  style={{ height: `${Math.max(2, (rate / 100) * 96)}px` }}
-                  title={`${p.bucket}: ${rate.toFixed(0)}% (${p.breached}/${p.total})`}
-                />
-                <span className="text-[9px] text-muted-foreground">
-                  {shortBucket(p.bucket)}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </ChartCard>
+    <Panel title="SLA breach rate" subtitle="share of SLA-bound tickets breached">
+      <TimeSeriesChart
+        data={rows}
+        xKey="bucket"
+        xFmt={shortBucket}
+        yFmt={(n) => `${n}%`}
+        valueFmt={(n) => `${n}%`}
+        series={[{ key: "rate", label: "Breach rate", color: C.warning, kind: "line" }]}
+        refLines={[{ y: 5, label: "target 5%", color: C.destructive }]}
+      />
+    </Panel>
   );
 }
 
 // ===== Channel mix =========================================================
 
 function ChannelCard({ points }: { points: ChannelPoint[] }) {
-  // Pivot the flat (bucket, channel, count) rows into per-bucket stacks.
-  const buckets: string[] = [];
-  const channels = new Set<string>();
-  const byBucket = new Map<string, Map<string, number>>();
-  for (const p of points) {
-    if (!byBucket.has(p.bucket)) {
-      byBucket.set(p.bucket, new Map());
-      buckets.push(p.bucket);
-    }
-    byBucket.get(p.bucket)!.set(p.channel, p.count);
-    channels.add(p.channel);
-  }
-  const channelList = Array.from(channels).sort();
-  const max = Math.max(
-    1,
-    ...buckets.map((b) =>
-      Array.from(byBucket.get(b)!.values()).reduce((a, c) => a + c, 0),
-    ),
-  );
+  const { rows, series } = pivotChannels(points, 5);
+  const colored = series.map((s, i) => ({ ...s, color: C.cat[i] ?? C.cat[C.cat.length - 1] }));
   return (
-    <ChartCard title="Channel mix over time" subtitle="which channels are growing">
-      {buckets.length === 0 ? (
-        <Empty />
-      ) : (
-        <>
-          <div className="flex items-end gap-1" style={{ height: 120 }}>
-            {buckets.map((b) => {
-              const m = byBucket.get(b)!;
-              const total = Array.from(m.values()).reduce((a, c) => a + c, 0);
-              return (
-                <div key={b} className="flex flex-1 flex-col items-center gap-1">
-                  <div
-                    className="flex w-full flex-col-reverse overflow-hidden rounded-t"
-                    style={{ height: `${(total / max) * 96}px` }}
-                    title={`${b}: ${total}`}
-                  >
-                    {channelList.map((c) => {
-                      const n = m.get(c) ?? 0;
-                      if (n === 0) return null;
-                      return (
-                        <div
-                          key={c}
-                          style={{
-                            flexGrow: n,
-                            backgroundColor: CHANNEL_COLORS[c] ?? CHANNEL_COLORS.unknown,
-                          }}
-                        />
-                      );
-                    })}
-                  </div>
-                  <span className="text-[9px] text-muted-foreground">
-                    {shortBucket(b)}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-          <Legend
-            items={channelList.map((c) => ({
-              label: c.replace(/_/g, " "),
-              color: CHANNEL_COLORS[c] ?? CHANNEL_COLORS.unknown,
-            }))}
-          />
-        </>
-      )}
-    </ChartCard>
+    <Panel title="Channel mix over time" subtitle="top 5 channels by volume + other">
+      <StackedBars data={rows} xKey="bucket" xFmt={shortBucket} series={colored} />
+    </Panel>
   );
 }
 
@@ -512,26 +299,24 @@ function RootCauseSection({
 
 function ClusterCard({ cluster: c }: { cluster: RootCauseCluster }) {
   return (
-    <Card className="border-l-2 border-l-warning">
-      <CardContent className="space-y-3 p-4">
-        <div className="flex items-start justify-between gap-2">
-          <div className="space-y-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <SignalBadge signal={c.signal_type} />
-              {c.worst_severity ? <SeverityBadge severity={c.worst_severity} /> : null}
-            </div>
-            <p className="text-sm font-medium text-foreground">{c.label}</p>
+    <div className="rounded-lg border border-border border-l-2 border-l-warning bg-card">
+      <div className="space-y-3 p-4">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <SignalBadge signal={c.signal_type} />
+            {c.worst_severity ? <SeverityBadge severity={c.worst_severity} /> : null}
           </div>
+          <p className="text-sm font-medium text-foreground">{c.label}</p>
         </div>
 
         <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <span className="inline-flex items-center gap-1">
             <AlertOctagon className="h-3 w-3" />
-            {c.ticket_count} complaints
+            <span className="tabular-nums">{c.ticket_count}</span> complaints
           </span>
           <span className="inline-flex items-center gap-1">
             <Users className="h-3 w-3" />
-            {c.customer_count} customers
+            <span className="tabular-nums">{c.customer_count}</span> customers
           </span>
           {c.amount_paise > 0 ? (
             <span className="inline-flex items-center gap-1">
@@ -548,7 +333,7 @@ function ClusterCard({ cluster: c }: { cluster: RootCauseCluster }) {
         </div>
 
         {c.narrative ? (
-          <div className="rounded-md border border-border bg-surface-muted/60 p-3">
+          <div className="rounded-md border border-border bg-surface-muted p-3">
             <div className="mb-1 flex items-center gap-1.5 text-2xs font-medium uppercase tracking-wider text-muted-foreground">
               <Sparkles className="h-3 w-3 text-primary" />
               {c.narrative_model === "incident-detector"
@@ -589,8 +374,8 @@ function ClusterCard({ cluster: c }: { cluster: RootCauseCluster }) {
             </Link>
           ))}
         </div>
-      </CardContent>
-    </Card>
+      </div>
+    </div>
   );
 }
 
@@ -614,49 +399,7 @@ function SeverityBadge({ severity }: { severity: string }) {
   return <Badge variant="muted">{severity}</Badge>;
 }
 
-// ===== Shared building blocks ==============================================
-
-function ChartCard({
-  title,
-  subtitle,
-  children,
-}: {
-  title: string;
-  subtitle?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">{title}</CardTitle>
-        {subtitle ? (
-          <p className="text-xs text-muted-foreground">{subtitle}</p>
-        ) : null}
-      </CardHeader>
-      <CardContent className="pt-0">{children}</CardContent>
-    </Card>
-  );
-}
-
-function Legend({
-  items,
-}: {
-  items: { label: string; className?: string; color?: string }[];
-}) {
-  return (
-    <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1">
-      {items.map((it) => (
-        <span key={it.label} className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
-          <span
-            className={cn("h-2 w-2 rounded-sm", it.className)}
-            style={it.color ? { backgroundColor: it.color } : undefined}
-          />
-          {it.label}
-        </span>
-      ))}
-    </div>
-  );
-}
+// ===== shared =============================================================
 
 function Empty() {
   return (
@@ -666,7 +409,9 @@ function Empty() {
   );
 }
 
-// ===== formatters ==========================================================
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
 
 function fmtPct(n: number): string {
   return `${(Math.round(n * 10) / 10).toFixed(1)}%`;

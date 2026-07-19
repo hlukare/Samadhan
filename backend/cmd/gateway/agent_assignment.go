@@ -21,16 +21,56 @@ import (
 // ticket, claim-next from a queue, and set one's own presence. All reuse the
 // existing ticket_assignments / agent_presence tables and the audit chain.
 
-// callerUserID resolves the authenticated caller to their seeded users.id by
-// username (the token's preferred_username). Returns "" when no active match.
+// callerUserID resolves the authenticated caller to their own users.id.
+// Thin alias for resolveActorUserID (matches by email or username) — kept for
+// readability at the assignment call sites. Returns "" when no active match.
 func callerUserID(ctx context.Context, pool *pgxpool.Pool, u *auth.User) string {
-	var id string
-	if err := pool.QueryRow(ctx,
-		`SELECT id::text FROM users WHERE username = $1 AND status = 'active' LIMIT 1`,
-		u.Username).Scan(&id); err != nil {
-		return ""
+	return resolveActorUserID(ctx, pool, u)
+}
+
+// agentCanAccessTicket enforces queue scoping: an agent may act on a ticket
+// only when it sits in one of their queues (or is assigned to them, or is not
+// yet routed to any queue). Supervisor/compliance are oversight roles and act
+// across all queues. Returns true for a ticket that doesn't exist so the
+// handler's own lookup produces the right 404 rather than masking it as a 403.
+func agentCanAccessTicket(ctx context.Context, pool *pgxpool.Pool, u *auth.User, ticketID string) bool {
+	if u.HasAnyRole(pii.RoleSupervisor, pii.RoleCompliance) {
+		return true
 	}
-	return id
+	uid := resolveActorUserID(ctx, pool, u)
+	if uid == "" {
+		return false
+	}
+	var allowed bool
+	if err := pool.QueryRow(ctx, `
+		SELECT NOT EXISTS (
+		    SELECT 1 FROM tickets t
+		     WHERE t.id = $1::uuid
+		       AND t.assigned_to IS DISTINCT FROM $2::uuid
+		       AND t.assigned_queue_id IS NOT NULL
+		       AND NOT EXISTS (
+		           SELECT 1 FROM queue_memberships m
+		            WHERE m.user_id = $2::uuid AND m.queue_id = t.assigned_queue_id))`,
+		ticketID, uid).Scan(&allowed); err != nil {
+		return false
+	}
+	return allowed
+}
+
+// requireTicketQueueScope wraps a ticket-scoped handler ({id} = ticket id) and
+// rejects agents acting outside their queues. Runs after auth middleware, so
+// the user is already in context; a nil user falls through to the handler's
+// own 401.
+func requireTicketQueueScope(pool *pgxpool.Pool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if u := auth.FromContext(r.Context()); u != nil &&
+			!agentCanAccessTicket(r.Context(), pool, u, r.PathValue("id")) {
+			httpx.WriteError(w, http.StatusForbidden, "out_of_queue_scope",
+				"ticket is not in one of your queues")
+			return
+		}
+		next(w, r)
+	}
 }
 
 // ----- GET /v1/agents ------------------------------------------------------
@@ -207,14 +247,23 @@ func handleReassign(pool *pgxpool.Pool) http.HandlerFunc {
 
 		var prevAssigned *string
 		var queueID *string
+		var curStatus string
 		if err := pool.QueryRow(ctx,
-			`SELECT assigned_to::text, assigned_queue_id::text FROM tickets WHERE id = $1 AND deleted_at IS NULL`,
-			ticketID).Scan(&prevAssigned, &queueID); err != nil {
+			`SELECT assigned_to::text, assigned_queue_id::text, status FROM tickets WHERE id = $1 AND deleted_at IS NULL`,
+			ticketID).Scan(&prevAssigned, &queueID, &curStatus); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				httpx.WriteError(w, http.StatusNotFound, "ticket_not_found", "")
 				return
 			}
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
+			return
+		}
+		// A terminal ticket has no owner to reassign — claim-next filters these
+		// out, so reassign must too (was an unguarded asymmetry).
+		switch curStatus {
+		case "resolved", "closed", "merged", "withdrawn", "rejected":
+			httpx.WriteError(w, http.StatusConflict, "ticket_terminal",
+				"cannot reassign a "+curStatus+" ticket")
 			return
 		}
 
@@ -314,7 +363,7 @@ func handleClaimNext(pool *pgxpool.Pool) http.HandlerFunc {
 			   AND assigned_to IS NULL
 			   AND deleted_at IS NULL
 			   AND status IN ('open','triaged','assigned','escalated')
-			 ORDER BY opened_at ASC
+			 ORDER BY severity ASC NULLS LAST, opened_at ASC
 			 LIMIT 1
 			 FOR UPDATE SKIP LOCKED`, queueID).Scan(&claimedID, &ticketNo)
 		if errors.Is(err, pgx.ErrNoRows) {

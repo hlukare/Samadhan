@@ -2,13 +2,15 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import {
+  Activity,
   AlertOctagon,
   BarChart3,
   Beaker,
   ChevronsLeft,
   ChevronsRight,
+  Cpu,
   FileText,
   Flame,
   Inbox,
@@ -20,6 +22,8 @@ import {
   ShieldCheck,
   TrendingUp,
   UserCheck,
+  UserCog,
+  UserPlus,
   Users,
   X,
 } from "lucide-react";
@@ -42,6 +46,9 @@ type NavSection = {
   heading: string;
   items: NavItem[];
 };
+
+// The four analytics pages share one filter lens carried in the URL query.
+const ANALYTICS_ROUTES = new Set(["/dashboard", "/heatmap", "/reports", "/trends"]);
 
 const SECTIONS: NavSection[] = [
   {
@@ -74,12 +81,16 @@ const SECTIONS: NavSection[] = [
       { label: "IO reviews",     href: "/compliance/io-reviews",icon: ListChecks,  allowed: ["compliance"] },
       { label: "RBI CMS",        href: "/compliance/rbi-cms",   icon: Landmark,    allowed: ["compliance"] },
       { label: "Audit chain",    href: "/compliance/audit",     icon: ShieldCheck, allowed: ["compliance"] },
+      { label: "AI governance",  href: "/compliance/ai-governance", icon: Cpu,     allowed: ["compliance"] },
     ],
   },
   {
     heading: "Admin",
     items: [
       { label: "Queues",   href: "/queues",   icon: Users,    allowed: ["admin", "supervisor", "agent"] },
+      { label: "Demo customers", href: "/customers", icon: UserPlus, allowed: ["admin"] },
+      { label: "Staff & roles", href: "/users", icon: UserCog, allowed: ["admin"] },
+      { label: "Auth activity", href: "/auth-activity", icon: Activity, allowed: ["admin", "supervisor"] },
       { label: "Settings", href: "/settings", icon: Settings, allowed: ["admin"] },
     ],
   },
@@ -97,6 +108,11 @@ export function Sidebar({
   onMobileClose?: () => void;
 }) {
   const pathname = usePathname();
+  const searchParams = useSearchParams();
+  // Carry the analytics filter lens across the four analytics pages so the
+  // global filter persists when navigating dashboard <-> trends <-> reports
+  // <-> heatmap (the URL query string is the lens — see lib/analytics-filters).
+  const carryQS = ANALYTICS_ROUTES.has(pathname) ? searchParams.toString() : "";
   const [collapsed, setCollapsed] = React.useState(false);
 
   React.useEffect(() => {
@@ -139,12 +155,15 @@ export function Sidebar({
       ) : null}
       <aside
         className={cn(
-          "flex h-screen shrink-0 flex-col border-r border-border bg-surface-subtle transition-[width,transform] duration-200",
-          // Desktop: sticky and width-toggled by collapsed.
+          "flex h-screen shrink-0 flex-col border-r border-border bg-surface-subtle transition-[width,transform] duration-200 print:hidden",
+          // Desktop: sticky at viewport top, width-toggled by collapsed.
+          // (lg:sticky overrides the mobile `fixed` at lg+; no lg:static — it
+          // would collide with lg:sticky under tailwind-merge and win, leaving
+          // the sidebar in normal flow so it scrolls away with the page.)
           "lg:sticky lg:top-0",
           collapsed ? "lg:w-[64px]" : "lg:w-[240px]",
           // Mobile: fixed off-canvas drawer at full nav width, slid in/out.
-          "fixed inset-y-0 left-0 z-50 w-[260px] lg:static",
+          "fixed inset-y-0 left-0 z-50 w-[260px]",
           mobileOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0",
         )}
       >
@@ -189,6 +208,11 @@ export function Sidebar({
                     item={item}
                     active={isActive(pathname, item.href)}
                     collapsed={collapsed}
+                    hrefOverride={
+                      carryQS && ANALYTICS_ROUTES.has(item.href)
+                        ? `${item.href}?${carryQS}`
+                        : undefined
+                    }
                   />
                 ))}
               </ul>
@@ -224,15 +248,17 @@ function NavLink({
   item,
   active,
   collapsed,
+  hrefOverride,
 }: {
   item: NavItem;
   active: boolean;
   collapsed: boolean;
+  hrefOverride?: string;
 }) {
   const Icon = item.icon;
   const link = (
     <Link
-      href={item.href}
+      href={hrefOverride ?? item.href}
       className={cn(
         "flex h-9 items-center gap-2.5 rounded-md px-2 text-sm transition-colors",
         active

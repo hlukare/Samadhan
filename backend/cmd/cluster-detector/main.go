@@ -44,6 +44,10 @@ const (
 	eventType       = "incidents.detected"
 	schemaVersion   = "1.0"
 	detectionMethod = "geo_time_cluster"
+	// refThreshold is the distinct-customer count for transaction-ref grouping —
+	// fixed low (2) because a shared RRN/UTR is high-precision, independent of the
+	// (larger) geo-surge threshold.
+	refThreshold = 2
 )
 
 type config struct {
@@ -168,27 +172,30 @@ type detector struct {
 }
 
 type cluster struct {
-	geoCity       string
-	geoState      *string
-	category      string
-	product       *string
-	ticketIDs     []uuid.UUID
-	firstOpenedAt time.Time
+	geoCity         string
+	geoState        *string
+	category        string
+	product         *string
+	ticketIDs       []uuid.UUID
+	firstOpenedAt   time.Time
+	detectionMethod string // "geo_time_cluster" | "transaction_ref_overlap"
+	refKey          string // the shared transaction reference, for ref clusters ("" otherwise)
 }
 
 func (d *detector) scan(ctx context.Context) error {
-	clusters, err := d.findClusters(ctx)
+	geo, err := d.findClusters(ctx)
 	if err != nil {
 		return fmt.Errorf("find clusters: %w", err)
 	}
-	if len(clusters) == 0 {
-		return nil
+	ref, err := d.findRefClusters(ctx)
+	if err != nil {
+		return fmt.Errorf("find ref clusters: %w", err)
 	}
-	for _, c := range clusters {
+	for _, c := range append(geo, ref...) {
 		incidentID, isNew, customers, err := d.attachOrCreateIncident(ctx, c)
 		if err != nil {
 			d.logger.Error().Err(err).
-				Str("geo_city", c.geoCity).
+				Str("detection_method", c.detectionMethod).
 				Str("category", c.category).
 				Msg("attach or create incident failed")
 			continue
@@ -202,7 +209,7 @@ func (d *detector) scan(ctx context.Context) error {
 		d.logger.Info().
 			Str("incident_id", incidentID.String()).
 			Bool("new_incident", isNew).
-			Str("geo_city", c.geoCity).
+			Str("detection_method", c.detectionMethod).
 			Str("category", c.category).
 			Int("tickets", len(c.ticketIDs)).
 			Int("customers", customers).
@@ -259,6 +266,70 @@ func (d *detector) findClusters(ctx context.Context) ([]cluster, error) {
 			return nil, fmt.Errorf("scan cluster: %w", err)
 		}
 		c.ticketIDs = ids
+		c.detectionMethod = detectionMethod // geo_time_cluster
+		clusters = append(clusters, c)
+	}
+	return clusters, rows.Err()
+}
+
+// findRefClusters groups SINGLE-ISSUE tickets that cite the same transaction
+// reference across >= threshold distinct customers within the scan window. A
+// shared RRN/UTR is high-precision, so a low threshold (2) is safe. Multi-issue
+// tickets (non-empty secondary_intents) are excluded — they must never be
+// auto-grouped or auto-closed (design §6).
+func (d *detector) findRefClusters(ctx context.Context) ([]cluster, error) {
+	rows, err := d.pool.Query(ctx, `
+		WITH refs AS (
+		    SELECT t.id, t.customer_id, t.category, t.product, t.geo_city, t.geo_state, t.opened_at,
+		           jsonb_array_elements_text(tr.classification->'entities'->'transaction_refs') AS ref
+		      FROM tickets t
+		      JOIN triage  tr ON tr.ticket_id = t.id
+		     WHERE t.opened_at  >= NOW() - $1::interval
+		       AND t.deleted_at IS NULL
+		       AND t.incident_id IS NULL
+		       AND t.parent_ticket_id IS NULL
+		       AND t.status NOT IN ('merged','closed','resolved','withdrawn','rejected')
+		       AND jsonb_array_length(COALESCE(tr.classification->'entities'->'transaction_refs','[]'::jsonb)) > 0
+		       AND jsonb_array_length(COALESCE(tr.classification->'secondary_intents','[]'::jsonb)) = 0
+		),
+		norm AS (
+		    -- Canonicalise the ref so the LLM's variants ("RRN 600..." vs "600...")
+		    -- group together: drop non-alphanumerics, upper-case, strip a leading
+		    -- label token. Grouping keys on nref; the raw ref is kept for display.
+		    SELECT id, customer_id, category, product, geo_city, geo_state, opened_at, ref,
+		           regexp_replace(upper(regexp_replace(ref, '[^A-Za-z0-9]', '', 'g')),
+		                          '^(RRN|UTR|REF|TXN)', '') AS nref
+		      FROM refs
+		)
+		SELECT min(ref)                               AS ref,
+		       array_agg(DISTINCT id)                 AS ticket_ids,
+		       (array_agg(category))[1]               AS category,
+		       (array_agg(product))[1]                AS product,
+		       COALESCE((array_agg(geo_city))[1], '') AS geo_city,
+		       (array_agg(geo_state))[1]              AS geo_state,
+		       min(opened_at)                         AS first_opened_at
+		  FROM norm
+		 WHERE nref <> ''
+		 GROUP BY nref
+		HAVING count(DISTINCT customer_id) >= $2`,
+		intervalString(d.cfg.scanWindow), refThreshold,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	clusters := make([]cluster, 0, 4)
+	for rows.Next() {
+		var c cluster
+		var ids []uuid.UUID
+		if err := rows.Scan(
+			&c.refKey, &ids, &c.category, &c.product, &c.geoCity, &c.geoState, &c.firstOpenedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan ref cluster: %w", err)
+		}
+		c.ticketIDs = ids
+		c.detectionMethod = "transaction_ref_overlap"
 		clusters = append(clusters, c)
 	}
 	return clusters, rows.Err()
@@ -281,36 +352,51 @@ func (d *detector) attachOrCreateIncident(
 	var incidentID uuid.UUID
 	var isNew bool
 
-	err = tx.QueryRow(ctx, `
-		SELECT id
-		  FROM incidents
-		 WHERE status IN ('open','investigating')
-		   AND detection_method = $1
-		   AND affected_category = $2
-		   AND geo_city = $3
-		   AND detected_at >= NOW() - $4::interval
-		 ORDER BY detected_at DESC
-		 LIMIT 1`,
-		detectionMethod, c.category, c.geoCity, intervalString(d.cfg.incidentRecency),
-	).Scan(&incidentID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	if c.detectionMethod == "transaction_ref_overlap" {
+		// Ref groups are keyed on the shared transaction reference, not geo —
+		// always a fresh incident (avoids two different refs collapsing into one;
+		// late-attach of a stray same-ref ticket is a v1.1 item).
 		isNew = true
+	} else {
+		err = tx.QueryRow(ctx, `
+			SELECT id
+			  FROM incidents
+			 WHERE status IN ('open','investigating')
+			   AND detection_method = $1
+			   AND affected_category = $2
+			   AND geo_city = $3
+			   AND detected_at >= NOW() - $4::interval
+			 ORDER BY detected_at DESC
+			 LIMIT 1`,
+			c.detectionMethod, c.category, c.geoCity, intervalString(d.cfg.incidentRecency),
+		).Scan(&incidentID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			isNew = true
+		} else if err != nil {
+			return uuid.Nil, false, 0, fmt.Errorf("lookup existing incident: %w", err)
+		}
+	}
+
+	if isNew {
 		severity := pickSeverity(len(c.ticketIDs))
+		var rootCause *string
+		if c.refKey != "" {
+			s := "shared transaction reference: " + c.refKey
+			rootCause = &s
+		}
 		err = tx.QueryRow(ctx, `
 			INSERT INTO incidents (
 			    severity, status, affected_product, affected_category,
-			    geo_city, geo_state, detection_method,
+			    geo_city, geo_state, detection_method, root_cause_hypothesis,
 			    first_ticket_at, detected_at, affected_ticket_count
 			)
-			VALUES ($1, 'open', $2, $3, $4, $5, $6, $7, NOW(), 0)
+			VALUES ($1, 'open', $2, $3, $4, $5, $6, $7, $8, NOW(), 0)
 			RETURNING id`,
-			severity, c.product, c.category, c.geoCity, c.geoState, detectionMethod, c.firstOpenedAt,
+			severity, c.product, c.category, c.geoCity, c.geoState, c.detectionMethod, rootCause, c.firstOpenedAt,
 		).Scan(&incidentID)
 		if err != nil {
 			return uuid.Nil, false, 0, fmt.Errorf("insert incident: %w", err)
 		}
-	} else if err != nil {
-		return uuid.Nil, false, 0, fmt.Errorf("lookup existing incident: %w", err)
 	}
 
 	tag, err := tx.Exec(ctx, `

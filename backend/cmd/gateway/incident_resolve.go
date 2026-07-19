@@ -28,11 +28,120 @@ type resolveIncidentRequest struct {
 }
 
 type resolveIncidentResponse struct {
-	IncidentID      string   `json:"incident_id"`
-	TicketsResolved int      `json:"tickets_resolved"`
-	TicketsFailed   int      `json:"tickets_failed"`
-	ResolvedTickets []string `json:"resolved_tickets"`
-	FailedTickets   []string `json:"failed_tickets,omitempty"`
+	IncidentID         string   `json:"incident_id"`
+	TicketsResolved    int      `json:"tickets_resolved"`
+	TicketsRepliedOpen int      `json:"tickets_replied_open"` // multi-issue: replied, left open
+	TicketsFailed      int      `json:"tickets_failed"`
+	TicketsSkipped     int      `json:"tickets_skipped"` // had a pending ticket-level co-sign
+	ResolvedTickets    []string `json:"resolved_tickets"`
+	FailedTickets      []string `json:"failed_tickets,omitempty"`
+}
+
+// resolveMember is one ticket in a group the bulk-resolve will act on.
+type resolveMember struct {
+	id, ticketNo, name, language, channel string
+	subject                               string // "Re: <orig>" for email so the reply threads; "" otherwise
+	multiIssue                            bool   // secondary_intents present → reply but never auto-close
+}
+
+// groupResolvePlan is the DB-side decision for a group bulk-resolve, separated
+// from the HTTP/dispatch side so the safety rules are unit-testable. A non-empty
+// blockedReason means the resolve must not proceed.
+type groupResolvePlan struct {
+	members       []resolveMember
+	skipped       int
+	blockedReason string
+}
+
+// planGroupResolve applies the bulk-resolve safety rules for an incident:
+//   - fraud / Class-C present  → blocked (handled individually, design §7)
+//   - no approved bulk_group_reply co-sign (or one pending) → blocked (four-eyes)
+//   - members with a pending ticket-level co-sign → skipped
+//   - remaining members classified single-issue vs multi-issue
+func planGroupResolve(ctx context.Context, pool *pgxpool.Pool, incidentID string) (groupResolvePlan, error) {
+	var p groupResolvePlan
+
+	var fraudCount int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM tickets
+		 WHERE incident_id = $1 AND deleted_at IS NULL AND category = 'fraud_suspected'
+		   AND status NOT IN ('resolved','closed','merged','withdrawn','rejected')`,
+		incidentID).Scan(&fraudCount); err != nil {
+		return p, err
+	}
+	if fraudCount > 0 {
+		p.blockedReason = "group contains fraud complaints — handle those individually, then bulk-resolve the rest"
+		return p, nil
+	}
+
+	var pendingFE, approvedFE bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM four_eyes_requests WHERE incident_id=$1 AND action_type='bulk_group_reply' AND status='pending'),
+		       EXISTS(SELECT 1 FROM four_eyes_requests WHERE incident_id=$1 AND action_type='bulk_group_reply' AND status='approved')`,
+		incidentID).Scan(&pendingFE, &approvedFE); err != nil {
+		return p, err
+	}
+	if pendingFE || !approvedFE {
+		p.blockedReason = "bulk send needs an approved four-eyes co-sign for this group"
+		return p, nil
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT t.id::text, t.ticket_no,
+		       COALESCE(c.name, 'Customer')          AS name,
+		       COALESCE(t.primary_language, 'en-IN')  AS language,
+		       COALESCE((SELECT ct.channel FROM channel_touches ct
+		                  WHERE ct.ticket_id = t.id AND ct.direction = 'in'
+		                  ORDER BY ct.received_at DESC LIMIT 1), 'email') AS channel,
+		       jsonb_array_length(COALESCE(tr.classification->'secondary_intents','[]'::jsonb)) > 0 AS multi_issue,
+		       COALESCE((SELECT ct.raw_metadata->>'subject' FROM channel_touches ct
+		                  WHERE ct.ticket_id = t.id AND ct.direction = 'in' AND ct.channel = 'email'
+		                  ORDER BY ct.received_at DESC LIMIT 1), '') AS orig_subject,
+		       EXISTS(SELECT 1 FROM four_eyes_requests fe WHERE fe.ticket_id = t.id AND fe.status = 'pending') AS skip_fe
+		  FROM tickets t
+		  JOIN customers c ON c.id = t.customer_id
+		  LEFT JOIN triage tr ON tr.ticket_id = t.id
+		 WHERE t.incident_id = $1
+		   AND t.deleted_at IS NULL
+		   AND t.status NOT IN ('resolved','closed','merged','withdrawn','rejected')`,
+		incidentID)
+	if err != nil {
+		return p, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m resolveMember
+		var origSubject string
+		var skipFE bool
+		if err := rows.Scan(&m.id, &m.ticketNo, &m.name, &m.language, &m.channel, &m.multiIssue, &origSubject, &skipFE); err != nil {
+			return p, err
+		}
+		if skipFE {
+			p.skipped++
+			continue
+		}
+		// Email threads on subject AND In-Reply-To (Gmail) — mirror the original
+		// "Re: <subject>" so the resolution lands in the same mail conversation.
+		// Other channels ignore subject. Mirrors ticket-svc/handler.go.
+		if m.channel == "email" {
+			m.subject = "Re: " + origSubject
+			if origSubject == "" {
+				m.subject = "Re: your message to Union Bank of India"
+			} else if strings.HasPrefix(strings.ToLower(origSubject), "re:") {
+				m.subject = origSubject
+			}
+		}
+		p.members = append(p.members, m)
+	}
+	return p, rows.Err()
+}
+
+// personalizedBody builds one customer's reply from THAT customer's own fields
+// plus the shared group narrative — never another ticket's data.
+func personalizedBody(name, ticketNo, narrative string) string {
+	return fmt.Sprintf(
+		"Dear %s,\n\nRegarding your complaint %s:\n\n%s\n\nWe apologise for the inconvenience and have resolved the underlying issue. — Union Bank of India",
+		name, ticketNo, narrative)
 }
 
 // handleResolveIncident implements the "fix once, reply to all" flow. The
@@ -80,109 +189,104 @@ func handleResolveIncident(pool *pgxpool.Pool, dispatcherURL string) http.Handle
 			return
 		}
 
-		// Resolve the caller to an internal users.id — the dispatcher writes
+		// Resolve the caller to their internal users.id — the dispatcher writes
 		// sent_by into draft_replies.sent_by_agent (a UUID FK) and rejects
-		// "system" on the HITL path. The seeded users are keyed by role name.
-		var agentID string
-		if err := pool.QueryRow(ctx,
-			`SELECT id::text FROM users WHERE username = $1 AND status = 'active' LIMIT 1`,
-			pii.HighestRole(user.Roles)).Scan(&agentID); err != nil {
-			log.FromContext(ctx).Error().Err(err).Msg("resolve actor user id")
+		// "system" on the HITL path.
+		agentID := resolveActorUserID(ctx, pool, user)
+		if agentID == "" {
+			log.FromContext(ctx).Error().Str("user", user.Username).Msg("resolve actor user id")
 			httpx.WriteError(w, http.StatusInternalServerError, "no_actor_user", "")
 			return
 		}
 
-		// Load the still-open tickets linked to this incident, with the data
-		// needed to personalise each reply: customer name, the channel/lang
-		// of their most recent inbound touch.
-		rows, err := pool.Query(ctx, `
-			SELECT t.id::text, t.ticket_no,
-			       COALESCE(c.name, 'Customer')          AS name,
-			       COALESCE(t.primary_language, 'en-IN')  AS language,
-			       COALESCE((SELECT ct.channel FROM channel_touches ct
-			                  WHERE ct.ticket_id = t.id AND ct.direction = 'in'
-			                  ORDER BY ct.received_at DESC LIMIT 1), 'email') AS channel
-			  FROM tickets t
-			  JOIN customers c ON c.id = t.customer_id
-			 WHERE t.incident_id = $1
-			   AND t.deleted_at IS NULL
-			   AND t.status NOT IN ('resolved','closed','merged','withdrawn','rejected')`,
-			incidentID)
+		// Apply the safety rules (fraud guard, four-eyes gate, multi-issue +
+		// skip classification) before any customer-facing send.
+		plan, err := planGroupResolve(ctx, pool, incidentID)
 		if err != nil {
-			log.FromContext(ctx).Error().Err(err).Msg("load incident tickets")
+			log.FromContext(ctx).Error().Err(err).Msg("plan group resolve")
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
 			return
 		}
-		type tk struct{ id, ticketNo, name, language, channel string }
-		var tickets []tk
-		for rows.Next() {
-			var t tk
-			if err := rows.Scan(&t.id, &t.ticketNo, &t.name, &t.language, &t.channel); err != nil {
-				rows.Close()
-				log.FromContext(ctx).Error().Err(err).Msg("scan incident ticket")
-				httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
-				return
-			}
-			tickets = append(tickets, t)
+		if plan.blockedReason != "" {
+			httpx.WriteError(w, http.StatusConflict, "blocked", plan.blockedReason)
+			return
 		}
-		rows.Close()
 
 		resp := resolveIncidentResponse{
 			IncidentID:      incidentID,
 			ResolvedTickets: []string{},
+			TicketsSkipped:  plan.skipped,
 		}
 		traceID := httpx.TraceIDFromContext(ctx)
 		tenant := os.Getenv("TENANT_ID")
 
-		for _, t := range tickets {
-			personalised := fmt.Sprintf(
-				"Dear %s,\n\nRegarding your complaint %s:\n\n%s\n\nWe apologise for the inconvenience and have resolved the underlying issue. — Union Bank of India",
-				t.name, t.ticketNo, narrative)
+		for _, m := range plan.members {
+			// PII-leak guard: each reply is built ONLY from this member's own
+			// fields plus the shared narrative — never another ticket's data.
+			body := personalizedBody(m.name, m.ticketNo, narrative)
 
+			var subject *string
+			if m.subject != "" {
+				subject = &m.subject
+			}
 			var draftID string
 			if err := pool.QueryRow(ctx, `
 				INSERT INTO draft_replies (
-				    ticket_id, body, language, channel, confidence, auto_send,
+				    ticket_id, body, subject, language, channel, confidence, auto_send,
 				    model_name, model_version, prompt_version, provider)
-				VALUES ($1, $2, $3, $4, 1.0, false,
+				VALUES ($1, $2, $3, $4, $5, 1.0, false,
 				        'incident-resolve', 'v1', 'incident-resolve-v1', 'none')
 				RETURNING id::text`,
-				t.id, personalised, t.language, t.channel).Scan(&draftID); err != nil {
-				log.FromContext(ctx).Error().Err(err).Str("ticket", t.ticketNo).Msg("insert incident draft")
+				m.id, body, subject, m.language, m.channel).Scan(&draftID); err != nil {
+				log.FromContext(ctx).Error().Err(err).Str("ticket", m.ticketNo).Msg("insert incident draft")
 				resp.TicketsFailed++
-				resp.FailedTickets = append(resp.FailedTickets, t.ticketNo)
+				resp.FailedTickets = append(resp.FailedTickets, m.ticketNo)
 				continue
 			}
 
-			if err := dispatchFinal(ctx, httpClient, dispatcherURL, draftID, agentID, true, traceID, tenant); err != nil {
-				log.FromContext(ctx).Error().Err(err).Str("ticket", t.ticketNo).Msg("dispatch incident reply")
+			// Multi-issue tickets get the shared reply but are NEVER auto-closed
+			// (mark_final=false) — their other open issue still needs handling.
+			markFinal := !m.multiIssue
+			if err := dispatchFinal(ctx, httpClient, dispatcherURL, draftID, agentID, markFinal, traceID, tenant); err != nil {
+				log.FromContext(ctx).Error().Err(err).Str("ticket", m.ticketNo).Msg("dispatch incident reply")
 				resp.TicketsFailed++
-				resp.FailedTickets = append(resp.FailedTickets, t.ticketNo)
+				resp.FailedTickets = append(resp.FailedTickets, m.ticketNo)
 				continue
 			}
-			resp.TicketsResolved++
-			resp.ResolvedTickets = append(resp.ResolvedTickets, t.ticketNo)
+			if m.multiIssue {
+				resp.TicketsRepliedOpen++
+			} else {
+				resp.TicketsResolved++
+				resp.ResolvedTickets = append(resp.ResolvedTickets, m.ticketNo)
+			}
 		}
 
-		// Mark the incident resolved + record the narrative as its root cause.
-		// Done after the fan-out so a total dispatch failure leaves it open.
-		if resp.TicketsResolved > 0 || len(tickets) == 0 {
+		// Incident is 'resolved' only when every member fully closed; otherwise
+		// 'investigating' (replies sent, but multi-issue/skipped/failed remain).
+		if resp.TicketsResolved+resp.TicketsRepliedOpen > 0 {
+			incStatusNew := "investigating"
+			if resp.TicketsFailed == 0 && resp.TicketsRepliedOpen == 0 && resp.TicketsSkipped == 0 && resp.TicketsResolved > 0 {
+				incStatusNew = "resolved"
+			}
 			if _, err := pool.Exec(ctx, `
 				UPDATE incidents
-				   SET status = 'resolved', resolved_at = NOW(),
-				       root_cause_hypothesis = COALESCE(root_cause_hypothesis, $2),
+				   SET status = $2,
+				       resolved_at = CASE WHEN $2 = 'resolved' THEN NOW() ELSE resolved_at END,
+				       root_cause_hypothesis = COALESCE(root_cause_hypothesis, $3),
 				       updated_at = NOW()
 				 WHERE id = $1`,
-				incidentID, narrative); err != nil {
-				log.FromContext(ctx).Error().Err(err).Msg("mark incident resolved")
+				incidentID, incStatusNew, narrative); err != nil {
+				log.FromContext(ctx).Error().Err(err).Msg("update incident status")
 			}
 			after, _ := json.Marshal(map[string]any{
-				"incident_id":      incidentID,
-				"tickets_resolved": resp.TicketsResolved,
-				"tickets_failed":   resp.TicketsFailed,
+				"incident_id":          incidentID,
+				"tickets_resolved":     resp.TicketsResolved,
+				"tickets_replied_open": resp.TicketsRepliedOpen,
+				"tickets_skipped":      resp.TicketsSkipped,
+				"tickets_failed":       resp.TicketsFailed,
 			})
 			if _, err := audit.Append(ctx, pool, audit.Event{
-				Scope: "system", ActorType: "supervisor", ActorID: user.Subject,
+				Scope: "system", ActorType: "supervisor", ActorID: agentID,
 				Action: "incident_resolved", AfterState: after,
 				Reason: "bulk-resolve fan-out: " + truncate(narrative, 200),
 			}); err != nil {
@@ -219,6 +323,9 @@ func dispatchFinal(
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if tok := os.Getenv("INTERNAL_DISPATCH_TOKEN"); tok != "" {
+		req.Header.Set("X-Internal-Token", tok)
+	}
 	res, err := client.Do(req)
 	if err != nil {
 		return err
@@ -235,4 +342,78 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n]
+}
+
+// ----- POST /v1/incidents/{id}/status --------------------------------------
+
+type incidentStatusRequest struct {
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// incidentStatuses are the states a supervisor/compliance may set by hand. The
+// incident lifecycle is flat (no transition graph like tickets): any of the
+// four is reachable from any other. ponytail: flat set is enough — add a graph
+// only if a real misuse path appears.
+var incidentStatuses = map[string]bool{
+	"open": true, "investigating": true, "resolved": true, "false_positive": true,
+}
+
+// handleChangeIncidentStatus lets a supervisor/compliance move an incident
+// through its lifecycle manually (the bulk-resolve flow still auto-sets status).
+func handleChangeIncidentStatus(pool *pgxpool.Pool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		user := auth.FromContext(ctx)
+		if user == nil {
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "")
+			return
+		}
+		if !user.HasAnyRole(pii.RoleSupervisor, pii.RoleCompliance) {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "")
+			return
+		}
+		incidentID := r.PathValue("id")
+		var body incidentStatusRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_body", "")
+			return
+		}
+		next := strings.TrimSpace(body.Status)
+		if !incidentStatuses[next] {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_status",
+				"status must be one of: open, investigating, resolved, false_positive")
+			return
+		}
+
+		var prev string
+		if err := pool.QueryRow(ctx, `SELECT status FROM incidents WHERE id=$1`, incidentID).Scan(&prev); err != nil {
+			httpx.WriteError(w, http.StatusNotFound, "incident_not_found", "")
+			return
+		}
+		// Stamp resolved_at on resolve, clear it otherwise. Built in Go (not a
+		// SQL CASE on $2) so $2's type is unambiguous — see the ticket handler.
+		setClause := "status = $2, resolved_at = NULL, updated_at = NOW()"
+		if next == "resolved" {
+			setClause = "status = $2, resolved_at = COALESCE(resolved_at, NOW()), updated_at = NOW()"
+		}
+		if _, err := pool.Exec(ctx,
+			`UPDATE incidents SET `+setClause+` WHERE id = $1`, incidentID, next); err != nil {
+			log.FromContext(ctx).Error().Err(err).Msg("update incident status")
+			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
+			return
+		}
+
+		after, _ := json.Marshal(map[string]any{"incident_id": incidentID, "status": next, "from": prev})
+		if _, err := audit.Append(ctx, pool, audit.Event{
+			Scope: "system", ActorType: pii.HighestRole(user.Roles), ActorID: resolveActorUserID(ctx, pool, user),
+			Action: "incident_status_changed", AfterState: after,
+			Reason: strings.TrimSpace(body.Reason),
+		}); err != nil {
+			log.FromContext(ctx).Warn().Err(err).Msg("audit incident_status_changed (non-fatal)")
+		}
+		log.FromContext(ctx).Info().Str("incident_id", incidentID).
+			Str("from", prev).Str("to", next).Str("by", user.Username).Msg("incident status changed")
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{"id": incidentID, "status": next})
+	}
 }

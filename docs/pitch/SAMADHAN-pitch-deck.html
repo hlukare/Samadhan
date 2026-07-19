@@ -1,0 +1,497 @@
+<title>SAMADHAN — Pitch Deck</title>
+<style>
+  :root{
+    --ink:#12161C; --slate:#586273; --paper:#F4F6F7; --card:#FFFFFF;
+    --maroon:#9E2A2B; --maroon-bright:#C1342F; --steel:#2C4A63; --steel-soft:#5C7C97;
+    --line:#DBE0E1; --line-2:#EAEDEC;
+    --ok:#2E6F4E; --warn:#9A6A12;
+    --serif:"Iowan Old Style","Palatino Linotype",Palatino,Georgia,serif;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    --mono:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+    -webkit-font-smoothing:antialiased;line-height:1.5}
+  .deck{scroll-snap-type:y mandatory;overflow-y:auto;height:100vh}
+  @media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+
+  /* progress + rail */
+  .progress{position:fixed;top:0;left:0;height:3px;background:var(--maroon);z-index:50;
+    transition:width .25s ease;width:0}
+  .rail{position:fixed;bottom:0;left:0;right:0;height:34px;z-index:40;
+    display:flex;align-items:center;justify-content:space-between;
+    padding:0 24px;font-family:var(--mono);font-size:11px;letter-spacing:.08em;
+    color:var(--slate);background:linear-gradient(to top,var(--paper) 60%,transparent);
+    text-transform:uppercase}
+  .rail b{color:var(--ink);font-weight:600}
+  .rail .dot{color:var(--maroon)}
+
+  /* slide shell */
+  .slide{scroll-snap-align:start;min-height:100vh;display:flex;flex-direction:column;
+    justify-content:center;padding:64px 7vw 72px;position:relative}
+  .slide-inner{width:100%;max-width:1120px;margin:0 auto}
+  .wide .slide-inner{max-width:1280px}
+
+  .eyebrow{font-family:var(--mono);font-size:12px;letter-spacing:.18em;
+    text-transform:uppercase;color:var(--maroon);margin:0 0 18px;display:flex;
+    gap:12px;align-items:center}
+  .eyebrow .num{color:var(--slate)}
+  .eyebrow::before{content:"";width:26px;height:1.5px;background:var(--maroon)}
+
+  h1{font-family:var(--serif);font-weight:600;letter-spacing:-.01em;
+    font-size:clamp(40px,6.5vw,82px);line-height:1.02;margin:0;text-wrap:balance}
+  h2{font-family:var(--serif);font-weight:600;letter-spacing:-.01em;
+    font-size:clamp(28px,4vw,46px);line-height:1.06;margin:0 0 8px;text-wrap:balance}
+  .lede{font-size:clamp(18px,2vw,23px);color:var(--slate);max-width:62ch;margin:18px 0 0;
+    line-height:1.45}
+  p{margin:0}
+
+  /* title slide */
+  .title-slide{background:
+     radial-gradient(120% 90% at 88% 6%,rgba(158,42,43,.06),transparent 55%),
+     linear-gradient(180deg,#fff, var(--paper));}
+  .wordmark{font-family:var(--serif);font-weight:600;font-size:clamp(64px,13vw,170px);
+    line-height:.9;letter-spacing:-.02em;margin:8px 0 0}
+  .wordmark .a{color:var(--maroon)}
+  .tag{font-size:clamp(19px,2.4vw,27px);color:var(--ink);max-width:24ch;margin:26px 0 0;
+    font-weight:450}
+  .chips{display:flex;flex-wrap:wrap;gap:10px;margin:34px 0 0}
+  .chip{font-family:var(--mono);font-size:11.5px;letter-spacing:.06em;text-transform:uppercase;
+    border:1px solid var(--line);background:var(--card);color:var(--slate);
+    padding:7px 12px;border-radius:2px}
+  .chip b{color:var(--ink);font-weight:600}
+  .byline{margin-top:44px;font-family:var(--mono);font-size:12px;color:var(--slate);
+    letter-spacing:.04em}
+
+  /* stat rows */
+  .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:0;margin-top:40px;
+    border-top:1px solid var(--line)}
+  .stat{padding:24px 22px 22px;border-right:1px solid var(--line)}
+  .stat:last-child{border-right:0}
+  .stat .big{font-family:var(--serif);font-size:clamp(34px,4.4vw,56px);line-height:1;
+    color:var(--maroon);font-weight:600;font-variant-numeric:tabular-nums}
+  .stat .cap{margin-top:10px;color:var(--slate);font-size:15px;line-height:1.4}
+
+  /* generic list grid */
+  .grid{display:grid;gap:1px;background:var(--line);border:1px solid var(--line);
+    margin-top:34px}
+  .g3{grid-template-columns:repeat(3,1fr)}
+  .g2{grid-template-columns:repeat(2,1fr)}
+  .cell{background:var(--card);padding:22px 22px 24px}
+  .cell .k{font-family:var(--mono);font-size:11px;letter-spacing:.12em;text-transform:uppercase;
+    color:var(--maroon);display:block;margin-bottom:10px}
+  .cell h3{margin:0 0 6px;font-size:19px;font-weight:600;letter-spacing:-.01em}
+  .cell p{color:var(--slate);font-size:14.5px;line-height:1.5}
+
+  /* solution capability strip */
+  .caps{display:grid;grid-template-columns:repeat(5,1fr);gap:1px;background:var(--line);
+    border:1px solid var(--line);margin-top:36px}
+  .cap-col{background:var(--card);padding:22px 18px 26px}
+  .cap-col .step{font-family:var(--mono);font-size:11px;color:var(--slate);letter-spacing:.1em}
+  .cap-col .verb{font-family:var(--serif);font-size:24px;font-weight:600;margin:14px 0 8px;
+    color:var(--maroon)}
+  .cap-col p{font-size:13.5px;color:var(--slate);line-height:1.45}
+
+  /* ===== flow diagram (visual journey) ===== */
+  .flow{margin-top:30px;overflow-x:auto;padding-bottom:8px}
+  .flow-track{display:flex;align-items:stretch;gap:0;min-width:920px}
+  .node{flex:1;background:var(--card);border:1px solid var(--line);border-radius:3px;
+    padding:16px 16px 18px;position:relative;display:flex;flex-direction:column;gap:6px}
+  .node + .node{margin-left:34px}
+  .node + .node::before{content:"→";position:absolute;left:-27px;top:50%;
+    transform:translateY(-50%);color:var(--steel-soft);font-size:20px;font-weight:700}
+  .node .stage{font-family:var(--mono);font-size:10.5px;letter-spacing:.1em;text-transform:uppercase;
+    color:var(--steel)}
+  .node .ttl{font-weight:650;font-size:16px;letter-spacing:-.01em}
+  .node .sub{font-size:13px;color:var(--slate);line-height:1.4}
+  .node.ai{border-color:rgba(158,42,43,.4);box-shadow:inset 3px 0 0 var(--maroon)}
+  .node.ai .stage{color:var(--maroon)}
+  .crosscut{display:flex;gap:14px;margin-top:22px;flex-wrap:wrap}
+  .cc{flex:1;min-width:220px;display:flex;gap:12px;align-items:flex-start;
+    background:var(--card);border:1px dashed var(--steel-soft);border-radius:3px;padding:14px 16px}
+  .cc .icon{font-family:var(--mono);color:var(--steel);font-weight:700;font-size:13px;
+    border:1px solid var(--steel-soft);border-radius:2px;padding:2px 7px;white-space:nowrap}
+  .cc .txt b{font-size:14px}
+  .cc .txt p{font-size:12.5px;color:var(--slate);line-height:1.4;margin-top:3px}
+
+  /* ===== technical flow ===== */
+  .tech{display:grid;grid-template-columns:1.3fr 1fr;gap:26px;margin-top:30px;align-items:start}
+  .layer{background:var(--card);border:1px solid var(--line);border-radius:3px;overflow:hidden}
+  .layer h4{margin:0;padding:13px 18px;font-family:var(--mono);font-size:11px;
+    letter-spacing:.12em;text-transform:uppercase;color:#fff;background:var(--steel);font-weight:600}
+  .layer.ai h4{background:var(--maroon)}
+  .layer ul{margin:0;padding:14px 18px 18px;list-style:none;display:flex;flex-direction:column;gap:9px}
+  .layer li{font-size:14px;display:flex;gap:10px;align-items:baseline;line-height:1.4}
+  .layer li .t{font-family:var(--mono);font-size:11px;color:var(--steel);min-width:74px;
+    text-transform:uppercase;letter-spacing:.05em}
+  .layer.ai li .t{color:var(--maroon)}
+  .layer li .d{color:var(--slate);font-size:12.5px}
+  .layer li b{font-weight:600;color:var(--ink)}
+  .bus{margin-top:16px;font-family:var(--mono);font-size:12px;color:var(--slate);
+    border:1px solid var(--line);background:var(--card);border-radius:3px;padding:14px 16px;
+    line-height:1.7;overflow-x:auto;white-space:nowrap}
+  .bus .ev{color:var(--ink);background:var(--line-2);padding:2px 6px;border-radius:2px}
+  .bus .ar{color:var(--maroon-bright);font-weight:700;padding:0 6px}
+
+  /* demo marker */
+  .demo-slide{background:linear-gradient(180deg,#fff,var(--paper))}
+  .demo-beats{display:grid;grid-template-columns:repeat(5,1fr);gap:1px;background:var(--line);
+    border:1px solid var(--line);margin-top:34px}
+  .beat{background:var(--card);padding:20px 16px 22px}
+  .beat .n{font-family:var(--serif);font-size:30px;color:var(--maroon);font-weight:600;line-height:1}
+  .beat h3{margin:12px 0 6px;font-size:15.5px;font-weight:650;letter-spacing:-.01em}
+  .beat p{font-size:12.5px;color:var(--slate);line-height:1.45}
+  .beat .tag{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+    color:var(--steel);margin-top:10px;display:block}
+
+  /* two-column real vs mock */
+  .split{display:grid;grid-template-columns:1fr 1fr;gap:24px;margin-top:32px}
+  .panel{border:1px solid var(--line);border-radius:3px;background:var(--card);overflow:hidden}
+  .panel .head{padding:14px 20px;font-weight:650;display:flex;justify-content:space-between;
+    align-items:center;border-bottom:1px solid var(--line)}
+  .panel .head .lab{font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase}
+  .panel.real .head{background:rgba(46,111,78,.08)} .panel.real .lab{color:var(--ok)}
+  .panel.mock .head{background:rgba(154,106,18,.09)} .panel.mock .lab{color:var(--warn)}
+  .panel ul{margin:0;padding:16px 20px 20px;list-style:none;display:flex;flex-direction:column;gap:11px}
+  .panel li{font-size:14.5px;line-height:1.45;display:flex;gap:10px}
+  .panel li::before{font-family:var(--mono);font-weight:700;font-size:13px}
+  .panel.real li::before{content:"✓";color:var(--ok)}
+  .panel.mock li::before{content:"≈";color:var(--warn)}
+  .panel li b{font-weight:650}
+  .panel li span{color:var(--slate)}
+
+  /* lead-the-field */
+  .lead-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:1px;background:var(--line);
+    border:1px solid var(--line);margin-top:30px}
+  .lead{background:var(--card);padding:20px 22px}
+  .lead .k{font-family:var(--mono);font-size:11px;color:var(--maroon);letter-spacing:.1em;
+    text-transform:uppercase}
+  .lead h3{margin:9px 0 6px;font-size:18px;font-weight:650;letter-spacing:-.01em}
+  .lead p{color:var(--slate);font-size:14px;line-height:1.45}
+
+  /* roadmap */
+  .road{margin-top:30px;display:flex;flex-direction:column;gap:0;border-top:1px solid var(--line)}
+  .rrow{display:grid;grid-template-columns:130px 1fr;gap:24px;padding:18px 4px;
+    border-bottom:1px solid var(--line)}
+  .rrow .when{font-family:var(--mono);font-size:12px;letter-spacing:.06em;text-transform:uppercase;
+    color:var(--maroon);padding-top:2px}
+  .rrow .what b{font-weight:650;font-size:16px}
+  .rrow .what p{color:var(--slate);font-size:14px;margin-top:4px;line-height:1.45;max-width:74ch}
+
+  /* close */
+  .close-slide{background:linear-gradient(180deg,var(--ink),#0a0d12);color:#EDEFF1}
+  .close-slide .eyebrow{color:#E9A6A0}
+  .close-slide .eyebrow::before{background:#E9A6A0}
+  .close-slide .eyebrow .num{color:#8A93A0}
+  .close-slide h2{color:#fff}
+  .thesis{font-family:var(--serif);font-size:clamp(26px,3.6vw,44px);line-height:1.18;
+    font-weight:500;max-width:24ch;margin:6px 0 0;text-wrap:balance}
+  .thesis .hl{color:#E9A6A0}
+  .close-foot{margin-top:46px;display:flex;gap:14px;flex-wrap:wrap;align-items:center;
+    font-family:var(--mono);font-size:12px;color:#9AA3AF;letter-spacing:.04em}
+  .close-foot .chip{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.14);color:#C9CFD6}
+  .close-foot .chip b{color:#fff}
+
+  /* nav hint + focus */
+  .hint{position:fixed;right:24px;bottom:44px;z-index:45;font-family:var(--mono);font-size:11px;
+    color:var(--slate);opacity:.8;display:flex;gap:8px;align-items:center}
+  .hint kbd{border:1px solid var(--line);background:var(--card);border-radius:3px;padding:2px 7px;
+    font-family:var(--mono);font-size:11px;color:var(--ink)}
+  :focus-visible{outline:2px solid var(--maroon);outline-offset:3px}
+
+  @media (max-width:880px){
+    .stats,.caps,.g3,.demo-beats,.lead-grid{grid-template-columns:1fr 1fr}
+    .tech,.split{grid-template-columns:1fr}
+    .stat:nth-child(2){border-right:0}
+    .slide{padding:56px 7vw 76px}
+  }
+  @media print{
+    .deck{height:auto;overflow:visible}
+    .slide{min-height:auto;page-break-after:always;padding:40px}
+    .rail,.hint,.progress{display:none}
+  }
+</style>
+
+<div class="progress" id="progress"></div>
+
+<main class="deck" id="deck">
+
+  <!-- 1 · TITLE -->
+  <section class="slide title-slide" data-rubric="Union Bank of India · RBI PS5">
+    <div class="slide-inner">
+      <p class="eyebrow"><span>Gen-AI Complaint Resolution</span></p>
+      <div class="wordmark">SAM<span class="a">A</span>DHAN</div>
+      <p class="tag">One dashboard for every complaint — triaged, drafted, and resolved with RBI-grounded AI.</p>
+      <div class="chips">
+        <span class="chip"><b>Problem Statement 5</b> · Unified Complaint Dashboard</span>
+        <span class="chip">Built for <b>Union Bank of India</b></span>
+        <span class="chip">On-prem · Agentic · Auditable</span>
+      </div>
+      <p class="byline">SAMADHAN — Samadhan means "resolution." · Live demo + walkthrough</p>
+    </div>
+  </section>
+
+  <!-- 2 · PROBLEM -->
+  <section class="slide" data-rubric="Rubric 1 · Problem & Business Relevance">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">01</span><span>The problem, as the bank lives it</span></p>
+      <h2>Complaints arrive on eight channels. People stitch them together by hand.</h2>
+      <p class="lede">WhatsApp, email, RBI CMS, social, branch walk-ins, IVR, letters, the app — each a separate inbox. An agent re-reads the same grievance three times, re-types the same reply, and hunts the right RBI circular before answering. Slow, inconsistent, and impossible to prove later.</p>
+      <div class="stats">
+        <div class="stat"><div class="big">8</div><div class="cap">disconnected complaint channels feeding no single view</div></div>
+        <div class="stat"><div class="big">~20</div><div class="cap">person-days a month spent hand-drafting RBI Ombudsman <b>Annexure-A</b> responses</div></div>
+        <div class="stat"><div class="big">30d</div><div class="cap">hard RBI resolution clock — with auto-escalation and penalties for a miss</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3 · BUSINESS RELEVANCE -->
+  <section class="slide" data-rubric="Rubric 1 · Problem & Business Relevance">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">02</span><span>Why this matters to Union Bank</span></p>
+      <h2>This is a regulatory obligation, not a support nicety.</h2>
+      <div class="grid g3">
+        <div class="cell"><span class="k">Regulatory exposure</span><h3>RB-IOS 2021</h3><p>Every channel needs a unique reference, a dated trail, and resolution inside the Ombudsman window. Gaps become regulator findings.</p></div>
+        <div class="cell"><span class="k">Operating cost</span><h3>Manual everything</h3><p>Triage, drafting, citation-hunting, and the monthly DSB / Annexure-A returns all run on people's time today.</p></div>
+        <div class="cell"><span class="k">Customer trust</span><h3>Inconsistent replies</h3><p>The answer depends on which agent, which channel, which day — with no grounding in the actual circular.</p></div>
+        <div class="cell"><span class="k">Provability</span><h3>Mutable status logs</h3><p>When the regulator asks "prove the timeline," a status field that anyone can edit is not evidence.</p></div>
+        <div class="cell"><span class="k">Pattern blindness</span><h3>No cross-complaint view</h3><p>A failing ATM or a mis-firing batch shows up as 200 separate tickets, not one root cause.</p></div>
+        <div class="cell"><span class="k">Data residency</span><h3>On-prem mandate</h3><p>A regulated Indian bank can't ship complaint PII to a third-party SaaS cloud. The AI has to run inside the bank.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4 · SOLUTION -->
+  <section class="slide" data-rubric="Rubric 1 → 2 · The solution">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">03</span><span>What SAMADHAN does</span></p>
+      <h2>One on-prem agentic platform — five jobs, end to end.</h2>
+      <div class="caps">
+        <div class="cap-col"><div class="step">01</div><div class="verb">Unify</div><p>All 8 channels into one deduplicated complaint pipeline — duplicates and related cases merged, not re-worked.</p></div>
+        <div class="cap-col"><div class="step">02</div><div class="verb">Triage</div><p>NLP classifies type, product, severity, sentiment & RBI-reportability — decided by a <b>rule engine</b>, not the model's whim.</p></div>
+        <div class="cap-col"><div class="step">03</div><div class="verb">Draft</div><p>A real LangGraph agent + RAG writes a reply grounded in the <b>specific RBI circular</b>, then auto-sends or queues for review.</p></div>
+        <div class="cap-col"><div class="step">04</div><div class="verb">Govern</div><p>Business-hours SLAs, an escalation ladder, maker-checker 4-eyes, and a tamper-evident <b>hash-chained audit</b>.</p></div>
+        <div class="cap-col"><div class="step">05</div><div class="verb">Close</div><p>One-click Annexure-A PDF, two-way RBI CMS, DPDP erasure, and "fix once, reply to all" surge handling.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5 · VISUAL FLOW -->
+  <section class="slide wide" data-rubric="Rubric 2 · Technology — the journey">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">04</span><span>The complaint journey — end to end</span></p>
+      <h2>From any channel to a grounded, auditable resolution.</h2>
+      <div class="flow">
+        <div class="flow-track">
+          <div class="node"><span class="stage">Intake</span><span class="ttl">8 channels</span><span class="sub">HMAC verify · sha256 idempotency · spam &amp; AV gate</span></div>
+          <div class="node"><span class="stage">Resolve identity</span><span class="ttl">Who is this?</span><span class="sub">Match customer or create stub · assign home branch</span></div>
+          <div class="node"><span class="stage">Unify</span><span class="ttl">One ticket</span><span class="sub">SAM-YYYY-NNNNNN · dedup &amp; merge across channels</span></div>
+          <div class="node ai"><span class="stage">AI triage + agent</span><span class="ttl">Class A / B / C</span><span class="sub">Rule-decided severity · LangGraph tools · RAG citation</span></div>
+          <div class="node ai"><span class="stage">Draft + gate</span><span class="ttl">Reply ready</span><span class="sub">Auto-send (safe Class A) or human-in-the-loop queue</span></div>
+          <div class="node"><span class="stage">Dispatch</span><span class="ttl">Same channel</span><span class="sub">Idempotent send · ticket resolved · customer answered</span></div>
+        </div>
+      </div>
+      <div class="crosscut">
+        <div class="cc"><span class="icon">SLA</span><div class="txt"><b>Always-on clocks</b><p>Business-hours SLA, breach/warn, auto-escalation ladder.</p></div></div>
+        <div class="cc"><span class="icon">AUDIT</span><div class="txt"><b>Hash-chained trail</b><p>Every state change SHA-256 chained, append-only at the DB.</p></div></div>
+        <div class="cc"><span class="icon">SURGE</span><div class="txt"><b>Incident clustering</b><p>Geo × category spikes detected automatically → fix once.</p></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 6 · TECHNICAL FLOW -->
+  <section class="slide wide" data-rubric="Rubric 2 · Engineering quality">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">05</span><span>How it's built</span></p>
+      <h2>Event-driven services on a Kafka spine — the AI is a real agent, not a script.</h2>
+      <div class="tech">
+        <div>
+          <div class="layer">
+            <h4>Platform · Go services</h4>
+            <ul>
+              <li><span class="t">Intake</span><span class="d"><b>5 channel adapters</b> → normalize to one pipeline</span></li>
+              <li><span class="t">Core</span><span class="d"><b>identity · ticket · dispatch</b> — create, merge, route, send</span></li>
+              <li><span class="t">Govern</span><span class="d"><b>scheduler</b> (SLA) · <b>cluster-detector</b> (surge) · 4-eyes</span></li>
+              <li><span class="t">Edge</span><span class="d"><b>gateway</b> — one authenticated REST API for the dashboard</span></li>
+            </ul>
+          </div>
+          <div class="layer ai" style="margin-top:18px">
+            <h4>AI service · Python / FastAPI</h4>
+            <ul>
+              <li><span class="t">Triage</span><span class="d">LLM <b>proposes</b> → deterministic <b>rule engine decides</b> class/severity</span></li>
+              <li><span class="t">Agent</span><span class="d">Real <b>LangGraph</b> StateGraph — 3 tools on live Postgres/Qdrant</span></li>
+              <li><span class="t">RAG</span><span class="d">Retrieves the <b>exact RBI circular</b> paragraph for grounding</span></li>
+              <li><span class="t">Drafter</span><span class="d">7-section reply · translate · auto-send gate</span></li>
+            </ul>
+          </div>
+        </div>
+        <div>
+          <div class="layer">
+            <h4>Infrastructure · on-prem</h4>
+            <ul>
+              <li><span class="t">Records</span><span class="d"><b>Postgres</b> — system of record + DB-level audit triggers</span></li>
+              <li><span class="t">Bus</span><span class="d"><b>Kafka</b> — 16 topics, idempotent producers/consumers</span></li>
+              <li><span class="t">Vectors</span><span class="d"><b>Qdrant</b> — semantic dedup + RBI circular search</span></li>
+              <li><span class="t">Objects</span><span class="d"><b>MinIO</b> — Annexure-A PDFs &amp; attachments</span></li>
+              <li><span class="t">Auth</span><span class="d"><b>OIDC (Dex)</b> — PKCE, JWT-validated, DB-driven roles</span></li>
+              <li><span class="t">LLM</span><span class="d">Pluggable — Groq / Gemini / <b>local Ollama</b></span></li>
+            </ul>
+          </div>
+          <div class="bus"><span class="ev">raw</span><span class="ar">→</span><span class="ev">identified</span><span class="ar">→</span><span class="ev">unified</span><span class="ar">→</span><span class="ev">triaged</span><span class="ar">→</span><span class="ev">agent.done</span><span class="ar">→</span><span class="ev">replies.ready</span><span class="ar">→</span><span class="ev">replies.sent</span></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 7 · DEMO MARKER -->
+  <section class="slide demo-slide" data-rubric="Live Demo · ~5 minutes">
+    <div class="slide-inner">
+      <p class="eyebrow"><span>Switch to the live application</span></p>
+      <h2>Five beats — intake to regulator, in the real running stack.</h2>
+      <div class="demo-beats">
+        <div class="beat"><div class="n">1</div><h3>Unify</h3><p>Same complaint on two channels converges to one ticket with both touches.</p><span class="tag">Dedup</span></div>
+        <div class="beat"><div class="n">2</div><h3>AI resolve</h3><p>Triage badge + rationale → agent tool-trace → RAG-cited draft → auto-sent.</p><span class="tag">Rubric 2</span></div>
+        <div class="beat"><div class="n">3</div><h3>Human gate</h3><p>A fraud case is <i>held</i> with the reason shown; agent edits and sends.</p><span class="tag">Bounded autonomy</span></div>
+        <div class="beat"><div class="n">4</div><h3>Govern</h3><p>4-eyes <i>blocks</i> resolve → approve → resolve. SLA + hash-chain intact.</p><span class="tag">Rubric 3</span></div>
+        <div class="beat"><div class="n">5</div><h3>Close loop</h3><p>One-click Annexure-A PDF → RBI CMS → incidents fix-once → trend RCA.</p><span class="tag">Regulatory</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 8 · SECURITY / ENTERPRISE -->
+  <section class="slide" data-rubric="Rubric 3 · Security & Enterprise Readiness">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">06</span><span>Built for a regulated bank</span></p>
+      <h2>Security and credibility are the design, not a feature flag.</h2>
+      <div class="grid g3">
+        <div class="cell"><span class="k">Data residency</span><h3>On-prem by design</h3><p>Whole stack — LLM included — runs inside the bank. No complaint PII leaves the perimeter.</p></div>
+        <div class="cell"><span class="k">Access</span><h3>OIDC + RBAC</h3><p>Real OIDC with PKCE, JWT signature/exp/aud validation, fail-closed. Roles read from the DB, not the token.</p></div>
+        <div class="cell"><span class="k">Privacy</span><h3>PII masking</h3><p>Phone/identity masked consistently across every endpoint and screen — unit-tested.</p></div>
+        <div class="cell"><span class="k">Evidence</span><h3>Append-only audit</h3><p>Every transition SHA-256 hash-chained; DB triggers <b>reject</b> updates/deletes. Tamper is detectable, not trusted.</p></div>
+        <div class="cell"><span class="k">Control</span><h3>Maker-checker (4-eyes)</h3><p>Sensitive actions need a second approver — maker ≠ checker enforced in SQL. Banking-native HITL.</p></div>
+        <div class="cell"><span class="k">AI safety</span><h3>Bounded autonomy</h3><p>Model only <b>proposes</b>; rules decide class/severity. Class A auto-sends; B/C are human-reviewed.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 9 · REAL VS MOCK -->
+  <section class="slide" data-rubric="Rubric 3 · Credibility — the honest answer">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">07</span><span>"Is it real?" — here's exactly what is</span></p>
+      <h2>The engine is real and running. The bank's systems are integration-shaped mocks.</h2>
+      <div class="split">
+        <div class="panel real">
+          <div class="head"><span>Real &amp; running</span><span class="lab">verified in code</span></div>
+          <ul>
+            <li><b>Full pipeline over Kafka</b> <span>— triage → agent → draft → dispatch, idempotent.</span></li>
+            <li><b>LangGraph agent</b> <span>— real tools hitting Postgres/Qdrant, real LLM.</span></li>
+            <li><b>Rule-firewalled triage</b> <span>— model can't decide class or severity.</span></li>
+            <li><b>Hash-chained audit</b> <span>— append-only at the database.</span></li>
+            <li><b>Annexure-A PDF</b> <span>— genuine 10-section report, hashed, in object store.</span></li>
+            <li><b>DPDP erasure</b> <span>— actually wipes PII with audit tombstones.</span></li>
+          </ul>
+        </div>
+        <div class="panel mock">
+          <div class="head"><span>Mocked by design</span><span class="lab">we'd never hold prod creds</span></div>
+          <ul>
+            <li><b>Finacle</b> <span>— core banking lookups.</span></li>
+            <li><b>NPCI</b> <span>— payments / dispute rails.</span></li>
+            <li><b>CRM</b> <span>— customer master.</span></li>
+            <li><b>RBI CMS</b> <span>— regulator portal (two-way, in-memory).</span></li>
+            <li style="color:var(--slate);font-size:13.5px;margin-top:4px">Each is shaped like the real integration. A hackathon proves the <b style="color:var(--ink)">platform</b>, not access to UBI production.</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 10 · WHERE WE LEAD -->
+  <section class="slide" data-rubric="Rubric 1 + 2 · Differentiation">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">08</span><span>Where SAMADHAN leads the field</span></p>
+      <h2>Things the big platforms make a bank assemble themselves.</h2>
+      <div class="lead-grid">
+        <div class="lead"><span class="k">Whitespace</span><h3>One-click RBI Annexure-A</h3><p>No commercial platform (Pega, Salesforce FSC, ServiceNow) ships the Ombudsman output. They give a configurable shell.</p></div>
+        <div class="lead"><span class="k">Grounding</span><h3>RBI-circular-cited replies</h3><p>Grounded to the specific circular paragraph — not a generic KB. The exact trust mechanism a regulator-facing channel needs.</p></div>
+        <div class="lead"><span class="k">Provable</span><h3>Tamper-evident audit ledger</h3><p>Append-only hash chain exceeds even Pega's field-level history. Cheap to build, disproportionately convincing.</p></div>
+        <div class="lead"><span class="k">Sovereign</span><h3>On-prem agentic AI</h3><p>The SaaS giants are all cloud. A real agentic loop running inside the bank is the data-residency story.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 11 · ROADMAP -->
+  <section class="slide" data-rubric="Rubric 3 · Enterprise maturity">
+    <div class="slide-inner">
+      <p class="eyebrow"><span class="num">09</span><span>What we'd harden for production</span></p>
+      <h2>We know exactly what's next — all scoped, none architectural.</h2>
+      <div class="road">
+        <div class="rrow"><div class="when">Regulatory</div><div class="what"><b>Internal Ombudsman lifecycle</b><p>20-day auto-escalation of rejected complaints, IO decision recording, and the statutory exclusion list — the mandate every bank under-builds.</p></div></div>
+        <div class="rrow"><div class="when">AI maturity</div><div class="what"><b>Draft-critic + eval slice</b><p>A second model validating each reply for grounding before send, plus a small RAGAS-style faithfulness check — the discipline the AI frontier converges on.</p></div></div>
+        <div class="rrow"><div class="when">Trust</div><div class="what"><b>Server-side audit verifier</b><p>The chain is written and DB-protected today; a server-side re-verification job makes tamper-evidence active, not latent.</p></div></div>
+        <div class="rrow"><div class="when">Product</div><div class="what"><b>Template library + customer self-service</b><p>A managed macro/KB library and a reference-number status page — the usability layer mature CX tools carry.</p></div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 12 · CLOSE -->
+  <section class="slide close-slide" data-rubric="Thank you">
+    <div class="slide-inner">
+      <p class="eyebrow"><span>The one-line thesis</span></p>
+      <p class="thesis">Commercial tools hand a bank a generic shell. <span class="hl">SAMADHAN is built around RBI's actual obligations</span> — grounded, gated, and provably auditable.</p>
+      <div class="close-foot">
+        <span class="chip"><b>SAMADHAN</b> · Resolution, by design</span>
+        <span class="chip">Union Bank of India · RBI PS5</span>
+        <span class="chip">Questions?</span>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="rail">
+  <span><span class="dot">●</span> SAM<b>A</b>DHAN</span>
+  <span id="railctx">Union Bank of India · RBI PS5</span>
+  <span><b id="cur">01</b> / <span id="tot">12</span></span>
+</div>
+
+<div class="hint"><kbd>↑</kbd><kbd>↓</kbd> navigate</div>
+
+<script>
+(function(){
+  var deck=document.getElementById('deck');
+  var slides=Array.prototype.slice.call(document.querySelectorAll('.slide'));
+  var prog=document.getElementById('progress');
+  var cur=document.getElementById('cur'),tot=document.getElementById('tot');
+  var ctx=document.getElementById('railctx');
+  tot.textContent=String(slides.length).padStart(2,'0');
+  var idx=0;
+
+  function pad(n){return String(n+1).padStart(2,'0');}
+  function update(){
+    prog.style.width=((idx)/(slides.length-1)*100)+'%';
+    cur.textContent=pad(idx);
+    ctx.textContent=slides[idx].getAttribute('data-rubric')||'';
+  }
+  function go(n){
+    idx=Math.max(0,Math.min(slides.length-1,n));
+    slides[idx].scrollIntoView({behavior:'smooth',block:'start'});
+    update();
+  }
+  // keep counter synced on manual scroll
+  var io=new IntersectionObserver(function(es){
+    es.forEach(function(e){
+      if(e.isIntersecting){idx=slides.indexOf(e.target);update();}
+    });
+  },{root:deck,threshold:0.55});
+  slides.forEach(function(s){io.observe(s);});
+
+  document.addEventListener('keydown',function(e){
+    if(e.key==='ArrowDown'||e.key==='PageDown'||e.key===' '||e.key==='ArrowRight'){e.preventDefault();go(idx+1);}
+    else if(e.key==='ArrowUp'||e.key==='PageUp'||e.key==='ArrowLeft'){e.preventDefault();go(idx-1);}
+    else if(e.key==='Home'){e.preventDefault();go(0);}
+    else if(e.key==='End'){e.preventDefault();go(slides.length-1);}
+  });
+  update();
+})();
+</script>

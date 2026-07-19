@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"samadhan/backend/internal/auth"
 	"samadhan/backend/internal/httpx"
@@ -45,7 +46,7 @@ type walkInAttachmentRefRequest struct {
 // handleWalkInIntake fronts the ingestion-branch service. Auth: agent /
 // supervisor / compliance (any staff). We strip and re-inject `recorded_by`
 // so the audit trail can't be forged.
-func handleWalkInIntake(branchURL string) http.HandlerFunc {
+func handleWalkInIntake(pool *pgxpool.Pool, branchURL string) http.HandlerFunc {
 	httpClient := &http.Client{Timeout: 10 * time.Second}
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -86,7 +87,7 @@ func handleWalkInIntake(branchURL string) http.HandlerFunc {
 			"complaint_text": body.ComplaintText,
 			"language":       body.Language,
 			"branch_code":    body.BranchCode,
-			"recorded_by":    user.Subject,
+			"recorded_by":    resolveActorUserID(ctx, pool, user),
 			"attachments":    body.Attachments,
 		}
 		payload, err := json.Marshal(forward)
@@ -136,7 +137,7 @@ func handleWalkInIntake(branchURL string) http.HandlerFunc {
 // streams via the browser scale to the P1c (audio) and P1d (scanned PDF)
 // sizes (~30-50 MB) without bumping JSON body caps. Auth is the same
 // staff-role gate as /v1/walk-in/intake.
-func handleWalkInAttachment(store *storage.Client, maxBytes int64) http.HandlerFunc {
+func handleWalkInAttachment(pool *pgxpool.Pool, store *storage.Client, maxBytes int64) http.HandlerFunc {
 	if maxBytes <= 0 {
 		maxBytes = 10 << 20 // 10 MB matches ATTACHMENT_MAX_BYTES default
 	}
@@ -185,7 +186,7 @@ func handleWalkInAttachment(store *storage.Client, maxBytes int64) http.HandlerF
 		key := "attachments/_staging/" + ref
 		if err := store.Put(ctx, key, file, header.Size, storage.PutOptions{
 			ContentType:  contentType,
-			UserMetadata: map[string]string{"Channel": "branch", "Uploader": user.Subject},
+			UserMetadata: map[string]string{"Channel": "branch", "Uploader": resolveActorUserID(ctx, pool, user)},
 		}); err != nil {
 			log.FromContext(ctx).Error().Err(err).Str("key", key).Msg("staging put failed")
 			httpx.WriteError(w, http.StatusBadGateway, "storage_write_failed", "")
@@ -220,5 +221,3 @@ func sanitiseUploadFilename(name string) string {
 	}
 	return name
 }
-
-

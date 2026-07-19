@@ -146,7 +146,7 @@ func handleRequestErasure(pool *pgxpool.Pool) http.HandlerFunc {
 		ev, err := audit.AppendInTx(ctx, tx, audit.Event{
 			Scope:      "system",
 			ActorType:  "compliance",
-			ActorID:    user.Subject,
+			ActorID:    resolveActorUserID(ctx, pool, user),
 			Action:     "erasure_requested",
 			AfterState: after,
 			Reason:     fmt.Sprintf("DPDP erasure requested for customer %s", customerID),

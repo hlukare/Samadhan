@@ -24,14 +24,17 @@ if [[ -f "${ROOT}/.env" ]]; then set -a; source "${ROOT}/.env"; set +a; fi
 
 : "${POSTGRES_USER:=samadhan}"
 : "${POSTGRES_DB:=samadhan}"
+: "${DB_ENC_KEY:?DB_ENC_KEY must be set (pgcrypto key for beneficiary_account)}"
+# Inject the pgcrypto key as the app.enc_key GUC on every psql connection.
+ENCOPT=(-e "PGOPTIONS=-c app.enc_key=${DB_ENC_KEY}")
 GATEWAY="${GATEWAY_URL:-http://localhost:8080}"
 AI_SVC="${AI_SVC_URL:-http://localhost:8000}"
 DEX="${DEX_HOST_URL:-http://localhost:5556/dex}"
 CLIENT_ID="${DEX_CLIENT_ID:-samadhan-dashboard}"
 CLIENT_SECRET="${DEX_CLIENT_SECRET:-samadhan-dashboard-secret-change-in-prod}"
 
-PSQL() { docker exec -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 "$@"; }
-PSQL1() { docker exec samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc "$1"; }
+PSQL() { docker exec "${ENCOPT[@]}" -i samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -v ON_ERROR_STOP=1 "$@"; }
+PSQL1() { docker exec "${ENCOPT[@]}" samadhan-postgres psql -U "${POSTGRES_USER}" -d "${POSTGRES_DB}" -tAc "$1"; }
 
 token() { # role -> id_token
     curl -sS -X POST "${DEX}/token" \
@@ -141,6 +144,31 @@ SQL
 echo "==> Resolved/active/unassigned spread:"
 PSQL1 "SELECT status, count(*) FROM tickets WHERE deleted_at IS NULL AND parent_ticket_id IS NULL AND status<>'merged' GROUP BY status ORDER BY 2 DESC;"
 
+# Pre-staged authenticated-balance example (Slice 3): a VERIFIED, resolved
+# balance disclosure for CIF-DEMO-OFF-01, so the ticket list shows a completed
+# OTP-verified balance answer without a live round-trip. kind=request → stays out
+# of complaint counts/RBI. Idempotent; placed before the HTTP beats so it always
+# runs even on a thin ticket set.
+echo "==> Staging a pre-verified balance example (demo-official off-01)"
+PSQL <<'SQL'
+DELETE FROM channel_touches WHERE ticket_id IN (SELECT id FROM tickets WHERE external_thread_id='demo-balance-off01');
+DELETE FROM tickets WHERE external_thread_id='demo-balance-off01';
+WITH ins AS (
+    INSERT INTO tickets (ticket_no, customer_id, kind, status, category, primary_language,
+                         assurance_tier, verified_until, external_thread_id, opened_at, resolved_at)
+    SELECT 'SAM-' || EXTRACT(YEAR FROM NOW())::int || '-DEMOBAL',
+           c.id, 'request', 'resolved', 'account_query', 'en-IN',
+           'VERIFIED', NOW() + interval '15 min', 'demo-balance-off01',
+           NOW() - interval '40 min', NOW() - interval '38 min'
+      FROM customers c WHERE c.cif = 'CIF-DEMO-OFF-01'
+    RETURNING id
+)
+INSERT INTO channel_touches (ticket_id, channel, direction, raw_content, received_at)
+SELECT id, 'whatsapp', 'in',  'What is the balance in my savings account?', NOW() - interval '40 min' FROM ins
+UNION ALL
+SELECT id, 'whatsapp', 'out', 'Your savings account …1001 has an available balance of ₹52,310.75. Is there anything else? — Union Bank of India', NOW() - interval '38 min' FROM ins;
+SQL
+
 # 6) Generate two real Annexure-A PDFs and submit one to the RBI CMS, through
 #    the live endpoints (compliance role). ai-service owns annexure generation;
 #    the gateway owns the RBI CMS submit.
@@ -191,10 +219,11 @@ echo "==> Shaping shared-beneficiary cluster"
 PSQL <<'SQL'
 UPDATE mock_transactions
    SET beneficiary_ifsc = 'HDFC0001234',
-       beneficiary_account = '50100098765432',
+       beneficiary_account_enc  = pgp_sym_encrypt('50100098765432', current_setting('app.enc_key')),
+       beneficiary_account_bidx = hmac('50100098765432', current_setting('app.enc_key'), 'sha256'),
        beneficiary_vpa = COALESCE(beneficiary_vpa, 'payee@hdfcbank')
  WHERE status = 'failed_at_beneficiary'
-   AND beneficiary_account IS NULL
+   AND beneficiary_account_enc IS NULL
    AND rrn IN (
        SELECT DISTINCT jsonb_array_elements_text(classification->'entities'->'transaction_refs')
          FROM triage

@@ -31,6 +31,7 @@ from app.rag.qdrant_index import get_rag_index
 from app.triage_svc import get_triage_service
 from app.workers.agent_worker import AgentWorker
 from app.workers.drafter_worker import DrafterWorker
+from app.workers.indexer_worker import IndexerWorker
 from app.workers.triage_worker import TriageWorker
 
 
@@ -67,9 +68,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # 1+2, and by the agent/drafter/annexure services below when LLM is wired.
     db_pool: asyncpg.Pool | None = None
     if settings.postgres_dsn:
+
+        async def _set_enc_key(conn: asyncpg.Connection) -> None:
+            # Load the pgcrypto key into app.enc_key so reads can decrypt
+            # identities.value_enc / beneficiary fields via current_setting().
+            # Must run on every acquire (setup=), not once per connection
+            # (init=): asyncpg runs RESET ALL when a connection is released
+            # back to the pool, which wipes the session GUC.
+            await conn.execute(
+                "SELECT set_config('app.enc_key', $1, false)",
+                settings.db_enc_key or "",
+            )
+
         try:
             db_pool = await asyncpg.create_pool(
-                settings.postgres_dsn, min_size=1, max_size=4
+                settings.postgres_dsn, min_size=1, max_size=4, setup=_set_enc_key
             )
             set_role_lookup_pool(db_pool)
         except Exception:  # noqa: BLE001
@@ -88,6 +101,17 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         except Exception:  # noqa: BLE001 — refuse to crash the API for a worker error
             log.exception("triage_worker_start_failed")
             worker = None
+
+    # Indexer: upserts post-materialise ticket vectors into Qdrant (pipeline
+    # reorder). Gated on Qdrant being up — no separate flag (ponytail).
+    indexer: IndexerWorker | None = None
+    if qdrant is not None:
+        try:
+            indexer = IndexerWorker(qdrant)
+            await indexer.start()
+        except Exception:  # noqa: BLE001
+            log.exception("indexer_worker_start_failed")
+            indexer = None
 
     # M8 + M9: agent + drafter services + workers. Both need Postgres + Groq.
     agent_worker: AgentWorker | None = None
@@ -134,6 +158,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         reset_agent_service()
         if worker is not None:
             await worker.stop()
+        if indexer is not None:
+            await indexer.stop()
         if rag_index is not None:
             await rag_index.stop()
         if qdrant is not None:

@@ -321,6 +321,7 @@ func handleDSBReturns(pool *pgxpool.Pool) http.HandlerFunc {
 			WHERE deleted_at IS NULL
 			  AND parent_ticket_id IS NULL
 			  AND status <> 'merged'
+			  AND kind = 'complaint'   -- design §4: requests (queries) are not complaints; exclude from RBI MIS
 			  AND opened_at >= $1 AND opened_at < $2`,
 			start, end).Scan(&out.TotalReceived, &out.RBIReportable, &out.Resolved,
 			&out.ResolvedWithinSLA, &out.Pending, &out.EscalatedToIO, &out.SubmittedToCMS); err != nil {

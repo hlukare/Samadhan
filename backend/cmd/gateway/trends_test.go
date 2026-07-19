@@ -42,12 +42,12 @@ func TestMoverPctChange(t *testing.T) {
 		curr, prev int
 		want       float64
 	}{
-		{0, 0, 0},      // absent both periods -> flat
-		{5, 0, 100},    // brand new this period
-		{0, 4, -100},   // disappeared
-		{14, 10, 40},   // +40%
-		{5, 10, -50},   // halved
-		{10, 10, 0},    // unchanged
+		{0, 0, 0},    // absent both periods -> flat
+		{5, 0, 100},  // brand new this period
+		{0, 4, -100}, // disappeared
+		{14, 10, 40}, // +40%
+		{5, 10, -50}, // halved
+		{10, 10, 0},  // unchanged
 	}
 	for _, c := range cases {
 		if got := moverPctChange(c.curr, c.prev); got != c.want {

@@ -88,23 +88,23 @@ type sampleTicket struct {
 }
 
 type rootCauseCluster struct {
-	Signature     string         `json:"signature"`
-	SignalType    string         `json:"signal_type"`
-	Label         string         `json:"label"`
-	Category      *string        `json:"category"`
-	Product       *string        `json:"product"`
-	GeoCity       *string        `json:"geo_city"`
-	TicketCount   int            `json:"ticket_count"`
-	CustomerCount int            `json:"customer_count"`
-	AmountPaise   int64          `json:"amount_paise"`
-	WorstSeverity *string        `json:"worst_severity"`
-	IncidentID    *string        `json:"incident_id"`
-	FirstAt       time.Time      `json:"first_at"`
-	LastAt        time.Time      `json:"last_at"`
-	SampleTickets []sampleTicket `json:"sample_tickets"`
-	Narrative     *string        `json:"narrative"`
-	NarrativeModel *string       `json:"narrative_model"`
-	NarrativeAt   *time.Time     `json:"narrative_generated_at"`
+	Signature      string         `json:"signature"`
+	SignalType     string         `json:"signal_type"`
+	Label          string         `json:"label"`
+	Category       *string        `json:"category"`
+	Product        *string        `json:"product"`
+	GeoCity        *string        `json:"geo_city"`
+	TicketCount    int            `json:"ticket_count"`
+	CustomerCount  int            `json:"customer_count"`
+	AmountPaise    int64          `json:"amount_paise"`
+	WorstSeverity  *string        `json:"worst_severity"`
+	IncidentID     *string        `json:"incident_id"`
+	FirstAt        time.Time      `json:"first_at"`
+	LastAt         time.Time      `json:"last_at"`
+	SampleTickets  []sampleTicket `json:"sample_tickets"`
+	Narrative      *string        `json:"narrative"`
+	NarrativeModel *string        `json:"narrative_model"`
+	NarrativeAt    *time.Time     `json:"narrative_generated_at"`
 }
 
 type trendsResponse struct {
@@ -121,7 +121,8 @@ type trendsResponse struct {
 }
 
 // baseFilter is the shared "real, top-level, live" ticket predicate.
-const baseFilter = `t.deleted_at IS NULL AND t.parent_ticket_id IS NULL AND t.status <> 'merged'`
+// design §4: requests (queries) are not complaints — exclude from all trends/analytics.
+const baseFilter = `t.deleted_at IS NULL AND t.parent_ticket_id IS NULL AND t.status <> 'merged' AND t.kind = 'complaint'`
 
 func clusterSig(signalType, key string) string {
 	sum := sha256.Sum256([]byte(signalType + "|" + key))
@@ -166,7 +167,8 @@ func handleTrends(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
-		days := parseWindowDays(r)
+		f := parseFilters(r)
+		days := f.windowDays()
 		unit := bucketUnit(days)
 		resp := trendsResponse{
 			GeneratedAt:    time.Now().UTC(),
@@ -190,11 +192,11 @@ func handleTrends(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 
 		// 1) Summary — current window vs the equal prior window.
-		cur, err := windowAgg(ctx, pool, days, 0)
+		cur, err := windowAgg(ctx, pool, false, f)
 		if fail("summary_cur", err) {
 			return
 		}
-		prv, err := windowAgg(ctx, pool, days*2, days)
+		prv, err := windowAgg(ctx, pool, true, f)
 		if fail("summary_prv", err) {
 			return
 		}
@@ -206,31 +208,31 @@ func handleTrends(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 
 		// 2) Volume series.
-		resp.Volume, err = queryVolume(ctx, pool, days, unit)
+		resp.Volume, err = queryVolume(ctx, pool, unit, f)
 		if fail("volume", err) {
 			return
 		}
 
-		// 3) Category top-movers (current half vs prior half of the window).
-		resp.CategoryMovers, err = queryCategoryMovers(ctx, pool, days)
+		// 3) Category top-movers (current window vs prior window).
+		resp.CategoryMovers, err = queryCategoryMovers(ctx, pool, f)
 		if fail("movers", err) {
 			return
 		}
 
 		// 4) Sentiment series.
-		resp.Sentiment, err = querySentiment(ctx, pool, days, unit)
+		resp.Sentiment, err = querySentiment(ctx, pool, unit, f)
 		if fail("sentiment", err) {
 			return
 		}
 
 		// 5) SLA / breach-rate series.
-		resp.SLA, err = querySLA(ctx, pool, days, unit)
+		resp.SLA, err = querySLA(ctx, pool, unit, f)
 		if fail("sla", err) {
 			return
 		}
 
 		// 6) Channel mix series.
-		resp.Channel, err = queryChannel(ctx, pool, days, unit)
+		resp.Channel, err = queryChannel(ctx, pool, unit, f)
 		if fail("channel", err) {
 			return
 		}
@@ -256,9 +258,16 @@ type windowMetrics struct {
 	vol, withSLA, breached, negative, sentTotal, autoResolved, resolved int
 }
 
-// windowAgg aggregates a single window: opened_at in [now-fromDays, now-toDays).
-func windowAgg(ctx context.Context, pool *pgxpool.Pool, fromDays, toDays int) (windowMetrics, error) {
+// windowAgg aggregates a single window: the current window (prior=false) or the
+// equal-length immediately-preceding window (prior=true), both range-aware.
+func windowAgg(ctx context.Context, pool *pgxpool.Pool, prior bool, f analyticsFilters) (windowMetrics, error) {
 	var m windowMetrics
+	dateSQL, dateArgs, next := f.dateWindow(1)
+	if prior {
+		dateSQL, dateArgs, next = f.priorWindow(1)
+	}
+	filterSQL, fargs := f.whereSQL(next)
+	args := append(append([]any{}, dateArgs...), fargs...)
 	err := pool.QueryRow(ctx, `
 		SELECT
 		  count(*) AS vol,
@@ -270,23 +279,22 @@ func windowAgg(ctx context.Context, pool *pgxpool.Pool, fromDays, toDays int) (w
 		  count(*) FILTER (WHERE t.status IN ('resolved','closed')) AS resolved
 		  FROM tickets t
 		  LEFT JOIN complaint_categories cc ON cc.id = t.category_id
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1)
-		   AND t.opened_at <  NOW() - make_interval(days => $2)`,
-		fromDays, toDays).Scan(
+		 WHERE `+baseFilter+dateSQL+filterSQL,
+		args...).Scan(
 		&m.vol, &m.withSLA, &m.breached, &m.negative, &m.sentTotal, &m.autoResolved, &m.resolved)
 	return m, err
 }
 
 // ---- series ---------------------------------------------------------------
 
-func queryVolume(ctx context.Context, pool *pgxpool.Pool, days int, unit string) ([]trendPoint, error) {
+func queryVolume(ctx context.Context, pool *pgxpool.Pool, unit string, f analyticsFilters) ([]trendPoint, error) {
+	dateSQL, dateArgs, next := f.dateWindow(1)
+	filterSQL, fargs := f.whereSQL(next)
 	rows, err := pool.Query(ctx, `
 		SELECT to_char(date_trunc('`+unit+`', t.opened_at), 'YYYY-MM-DD') AS bucket, count(*)
 		  FROM tickets t
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1)
-		 GROUP BY 1 ORDER BY 1`, days)
+		 WHERE `+baseFilter+dateSQL+filterSQL+`
+		 GROUP BY 1 ORDER BY 1`, append(append([]any{}, dateArgs...), fargs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -302,19 +310,23 @@ func queryVolume(ctx context.Context, pool *pgxpool.Pool, days int, unit string)
 	return out, rows.Err()
 }
 
-func queryCategoryMovers(ctx context.Context, pool *pgxpool.Pool, days int) ([]categoryMover, error) {
-	// Curr = most recent `days`; Prev = the `days` before that. Split inside one
-	// scan of the 2*days window.
+func queryCategoryMovers(ctx context.Context, pool *pgxpool.Pool, f analyticsFilters) ([]categoryMover, error) {
+	// Curr = current window; Prev = the equal-length window before it. Both are
+	// range-aware; the curr/prev split uses FILTER clauses with each window's
+	// own predicate, and the outer WHERE scans the union (curr OR prev).
+	currSQL, currArgs, next := f.dateWindow(1)
+	priorSQL, priorArgs, next := f.priorWindow(next)
+	filterSQL, fargs := f.whereSQL(next)
+	args := append(append(append([]any{}, currArgs...), priorArgs...), fargs...)
 	rows, err := pool.Query(ctx, `
 		SELECT COALESCE(t.category, 'uncategorised') AS category,
 		       COALESCE(MAX(cc.display_name), INITCAP(REPLACE(COALESCE(t.category,'uncategorised'),'_',' '))) AS label,
-		       count(*) FILTER (WHERE t.opened_at >= NOW() - make_interval(days => $1)) AS curr,
-		       count(*) FILTER (WHERE t.opened_at <  NOW() - make_interval(days => $1)) AS prev
+		       count(*) FILTER (WHERE TRUE`+currSQL+`) AS curr,
+		       count(*) FILTER (WHERE TRUE`+priorSQL+`) AS prev
 		  FROM tickets t
 		  LEFT JOIN complaint_categories cc ON cc.id = t.category_id
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1) * 2
-		 GROUP BY 1`, days)
+		 WHERE `+baseFilter+` AND ((TRUE`+currSQL+`) OR (TRUE`+priorSQL+`))`+filterSQL+`
+		 GROUP BY 1`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -345,16 +357,17 @@ func queryCategoryMovers(ctx context.Context, pool *pgxpool.Pool, days int) ([]c
 	return out, nil
 }
 
-func querySentiment(ctx context.Context, pool *pgxpool.Pool, days int, unit string) ([]sentimentPoint, error) {
+func querySentiment(ctx context.Context, pool *pgxpool.Pool, unit string, f analyticsFilters) ([]sentimentPoint, error) {
+	dateSQL, dateArgs, next := f.dateWindow(1)
+	filterSQL, fargs := f.whereSQL(next)
 	rows, err := pool.Query(ctx, `
 		SELECT to_char(date_trunc('`+unit+`', t.opened_at), 'YYYY-MM-DD') AS bucket,
 		       count(*) FILTER (WHERE t.sentiment IN `+negativeSentiment+`) AS negative,
 		       count(*) FILTER (WHERE t.sentiment = 'neutral') AS neutral,
 		       count(*) FILTER (WHERE t.sentiment IN ('polite','appreciative')) AS positive
 		  FROM tickets t
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1)
-		 GROUP BY 1 ORDER BY 1`, days)
+		 WHERE `+baseFilter+dateSQL+filterSQL+`
+		 GROUP BY 1 ORDER BY 1`, append(append([]any{}, dateArgs...), fargs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -370,15 +383,16 @@ func querySentiment(ctx context.Context, pool *pgxpool.Pool, days int, unit stri
 	return out, rows.Err()
 }
 
-func querySLA(ctx context.Context, pool *pgxpool.Pool, days int, unit string) ([]slaPoint, error) {
+func querySLA(ctx context.Context, pool *pgxpool.Pool, unit string, f analyticsFilters) ([]slaPoint, error) {
+	dateSQL, dateArgs, next := f.dateWindow(1)
+	filterSQL, fargs := f.whereSQL(next)
 	rows, err := pool.Query(ctx, `
 		SELECT to_char(date_trunc('`+unit+`', t.opened_at), 'YYYY-MM-DD') AS bucket,
 		       count(*) FILTER (WHERE t.sla_resolution_deadline IS NOT NULL AND t.sla_breach_count > 0) AS breached,
 		       count(*) FILTER (WHERE t.sla_resolution_deadline IS NOT NULL) AS total
 		  FROM tickets t
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1)
-		 GROUP BY 1 ORDER BY 1`, days)
+		 WHERE `+baseFilter+dateSQL+filterSQL+`
+		 GROUP BY 1 ORDER BY 1`, append(append([]any{}, dateArgs...), fargs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -394,8 +408,10 @@ func querySLA(ctx context.Context, pool *pgxpool.Pool, days int, unit string) ([
 	return out, rows.Err()
 }
 
-func queryChannel(ctx context.Context, pool *pgxpool.Pool, days int, unit string) ([]channelPoint, error) {
+func queryChannel(ctx context.Context, pool *pgxpool.Pool, unit string, f analyticsFilters) ([]channelPoint, error) {
 	// A ticket's channel = the channel of its first inbound touch.
+	dateSQL, dateArgs, next := f.dateWindow(1)
+	filterSQL, fargs := f.whereSQL(next)
 	rows, err := pool.Query(ctx, `
 		WITH first_touch AS (
 		  SELECT DISTINCT ON (ct.ticket_id) ct.ticket_id, ct.channel
@@ -408,9 +424,8 @@ func queryChannel(ctx context.Context, pool *pgxpool.Pool, days int, unit string
 		       count(*)
 		  FROM tickets t
 		  LEFT JOIN first_touch ft ON ft.ticket_id = t.id
-		 WHERE `+baseFilter+`
-		   AND t.opened_at >= NOW() - make_interval(days => $1)
-		 GROUP BY 1, 2 ORDER BY 1, 2`, days)
+		 WHERE `+baseFilter+dateSQL+filterSQL+`
+		 GROUP BY 1, 2 ORDER BY 1, 2`, append(append([]any{}, dateArgs...), fargs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -498,8 +513,8 @@ func clusterGeoCategory(ctx context.Context, pool *pgxpool.Pool, days int) ([]ro
 	for rows.Next() {
 		var (
 			category, product, geoCity, label, worst *string
-			c                                         rootCauseCluster
-			ids, nos                                  []string
+			c                                        rootCauseCluster
+			ids, nos                                 []string
 		)
 		if err := rows.Scan(&category, &product, &geoCity, &label,
 			&c.TicketCount, &c.CustomerCount, &worst, &c.FirstAt, &c.LastAt, &ids, &nos); err != nil {
@@ -526,7 +541,8 @@ func clusterSharedBeneficiary(ctx context.Context, pool *pgxpool.Pool, days int)
 	rows, err := pool.Query(ctx, `
 		WITH tx AS (
 		  SELECT DISTINCT t.id AS ticket_id, t.ticket_no, t.customer_id, t.severity, t.opened_at,
-		         mt.beneficiary_ifsc, mt.beneficiary_account, mt.amount_paise, mt.rrn
+		         mt.beneficiary_ifsc, mt.beneficiary_account_enc, mt.beneficiary_account_bidx,
+		         mt.amount_paise, mt.rrn
 		    FROM tickets t
 		    JOIN triage tr ON tr.ticket_id = t.id
 		    CROSS JOIN LATERAL jsonb_array_elements_text(
@@ -535,9 +551,12 @@ func clusterSharedBeneficiary(ctx context.Context, pool *pgxpool.Pool, days int)
 		   WHERE `+baseFilter+`
 		     AND t.opened_at >= NOW() - make_interval(days => $1)
 		     AND mt.status LIKE 'failed%'
-		     AND mt.beneficiary_account IS NOT NULL
+		     AND mt.beneficiary_account_enc IS NOT NULL
 		)
-		SELECT beneficiary_ifsc, beneficiary_account,
+		-- Group on the blind index (deterministic); decrypt one ciphertext per
+		-- group for the label (every row in a group shares the same account).
+		SELECT beneficiary_ifsc,
+		       MIN(pgp_sym_decrypt(beneficiary_account_enc, current_setting('app.enc_key'))) AS beneficiary_account,
 		       count(DISTINCT ticket_id) AS ticket_count,
 		       count(DISTINCT customer_id) AS customer_count,
 		       SUM(amount_paise) AS amount_paise,
@@ -547,7 +566,7 @@ func clusterSharedBeneficiary(ctx context.Context, pool *pgxpool.Pool, days int)
 		       (array_agg(DISTINCT ticket_id::text))[1:3] AS sample_ids,
 		       (array_agg(DISTINCT ticket_no))[1:3] AS sample_nos
 		  FROM tx
-		 GROUP BY beneficiary_ifsc, beneficiary_account
+		 GROUP BY beneficiary_ifsc, beneficiary_account_bidx
 		HAVING count(DISTINCT ticket_id) >= $2`, days, clusterMinTickets)
 	if err != nil {
 		return nil, err
@@ -595,7 +614,7 @@ func clusterIncidents(ctx context.Context, pool *pgxpool.Pool, days int) ([]root
 		       (array_agg(t.id::text ORDER BY t.opened_at) FILTER (WHERE t.id IS NOT NULL))[1:3] AS sample_ids,
 		       (array_agg(t.ticket_no ORDER BY t.opened_at) FILTER (WHERE t.id IS NOT NULL))[1:3] AS sample_nos
 		  FROM incidents i
-		  LEFT JOIN tickets t ON t.incident_id = i.id AND t.deleted_at IS NULL
+		  LEFT JOIN tickets t ON t.incident_id = i.id AND t.deleted_at IS NULL AND t.kind = 'complaint'
 		 WHERE i.status <> 'false_positive'
 		   AND i.detected_at >= NOW() - make_interval(days => $1)
 		 GROUP BY i.id`, days)
@@ -606,10 +625,10 @@ func clusterIncidents(ctx context.Context, pool *pgxpool.Pool, days int) ([]root
 	out := []rootCauseCluster{}
 	for rows.Next() {
 		var (
-			id                                        string
-			category, product, geoCity, worst, hypo   *string
-			c                                         rootCauseCluster
-			ids, nos                                  []string
+			id                                      string
+			category, product, geoCity, worst, hypo *string
+			c                                       rootCauseCluster
+			ids, nos                                []string
 		)
 		if err := rows.Scan(&id, &category, &product, &geoCity, &worst, &hypo,
 			&c.TicketCount, &c.CustomerCount, &c.FirstAt, &c.LastAt, &ids, &nos); err != nil {

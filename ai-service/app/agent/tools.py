@@ -82,7 +82,9 @@ async def check_transaction(rrn: str) -> dict[str, Any]:
         row = await conn.fetchrow(
             """
             SELECT rrn, txn_type, amount_paise, currency, status, failure_reason,
-                   beneficiary_vpa, beneficiary_account, beneficiary_ifsc,
+                   beneficiary_vpa,
+                   pgp_sym_decrypt(beneficiary_account_enc, current_setting('app.enc_key')) AS beneficiary_account,
+                   beneficiary_ifsc,
                    initiated_at, settled_at, reversed_at
               FROM mock_transactions
              WHERE rrn = $1
@@ -143,7 +145,8 @@ async def fetch_customer(customer_id: str) -> dict[str, Any]:
         if cust is None:
             return {"status": "not_found", "customer_id": customer_id}
         identities = await conn.fetch(
-            "SELECT type, value FROM identities WHERE customer_id = $1::uuid",
+            "SELECT type, pgp_sym_decrypt(value_enc, current_setting('app.enc_key')) AS value"
+            " FROM identities WHERE customer_id = $1::uuid",
             customer_id,
         )
         recent_count = await conn.fetchval(

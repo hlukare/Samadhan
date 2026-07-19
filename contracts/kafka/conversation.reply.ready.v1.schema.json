@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://samadhan.ubi/contracts/kafka/conversation.reply.ready.v1",
+  "title": "conversation.reply.ready v1",
+  "description": "Emitted by ticket-svc for a TICKETLESS conversation reply (chit-chat ack, request deflect, OTP prompt, authenticated balance). The notification-dispatcher resolves the recipient from the customer's identities (no ticket/draft exists) and records the outbound message as a channel_touch on the conversation. The grievance reply path (replies.ready.v1) is unchanged.",
+  "x-producers": ["ticket-svc"],
+  "x-consumers": ["notification-dispatcher"],
+  "allOf": [
+    { "$ref": "_common.schema.json" },
+    {
+      "type": "object",
+      "properties": {
+        "event_type": { "const": "conversation.reply.ready" },
+        "schema_version": { "const": "1.0" },
+        "payload": {
+          "type": "object",
+          "required": ["conversation_id", "customer_id", "channel", "body", "language", "tag"],
+          "properties": {
+            "conversation_id": { "type": "string", "format": "uuid" },
+            "customer_id": { "type": "string", "format": "uuid" },
+            "channel": {
+              "type": "string",
+              "description": "Channel the reply is dispatched on (same conversation/channel as the inbound).",
+              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter", "telegram"]
+            },
+            "external_thread_id": {
+              "type": ["string", "null"],
+              "description": "Channel-native handle (Telegram chat_id / email thread token). Recipient hint; the dispatcher falls back to the customer's identities."
+            },
+            "subject": {
+              "type": ["string", "null"],
+              "description": "Required for email channel; null for others."
+            },
+            "body": {
+              "type": "string",
+              "description": "Final reply text, in the target language.",
+              "maxLength": 50000
+            },
+            "language": {
+              "type": "string",
+              "pattern": "^[a-z]{2,3}(-[A-Z]{2})?$"
+            },
+            "tag": {
+              "type": "string",
+              "description": "System-reply kind for the model fingerprint (model_name = 'system-' + tag): chat | deflect | otp | auth | balance.",
+              "enum": ["chat", "deflect", "otp", "auth", "balance"]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,11 +1,17 @@
 """Triage worker.
 
-Subscribes to `complaints.unified.v1`, runs the same `TriageService` the
-REST endpoint uses, and publishes `complaints.triaged.v1`.
+Subscribes to `complaints.identified.v1` (BEFORE any ticket exists — pipeline
+reorder, Ops Spec §3), classifies the message, computes the dedup/identity
+decision, and publishes `complaints.classified.v1`. ticket-svc then materialises
+the right ticket (new / append / reopen) in one step, with no transient row.
 
-Persistence is intentionally out of scope here — ticket-svc (Go) is the
-single writer to the `tickets` + `triage` tables. This worker is
-stateless: receive event, classify, publish, commit.
+The intent-vector embedding is carried on the event so ticket-svc can re-emit it
+to the indexer (Qdrant upsert keyed by the real ticket_id) without a re-embed —
+hence this worker no longer upserts Qdrant itself.
+
+Persistence is out of scope — ticket-svc (Go) is the single writer to the
+`tickets` + `triage` tables. This worker is stateless: receive, classify,
+publish, commit.
 
 Run as an asyncio background task owned by the FastAPI lifespan
 (`app/main.py`). Set `ENABLE_TRIAGE_WORKER=false` to disable.
@@ -30,12 +36,19 @@ from app.log import log, set_trace_id
 from app.qdrant_db import QdrantTicketIndex
 from app.triage_svc import TriageInput, TriageService
 
-UNIFIED_TOPIC = "complaints.unified.v1"
-TRIAGED_TOPIC = "complaints.triaged.v1"
+IDENTIFIED_TOPIC = "complaints.identified.v1"
+CLASSIFIED_TOPIC = "complaints.classified.v1"
 
 SERVICE_NAME = "ai-service"
 SCHEMA_VERSION = "1.0"
-EVENT_TYPE = "complaints.triaged"
+EVENT_TYPE = "complaints.classified"
+
+# A dedup parent must still be active to absorb/link a new complaint (Ops Spec
+# §3 rule 3 "OPEN tickets only"). Mirrors the Go set in ticket-svc.
+_ACTIVE_STATUSES = frozenset({
+    "open", "triaged", "assigned", "in_review",
+    "awaiting_customer", "awaiting_third_party", "escalated",
+})
 
 
 class TriageWorker:
@@ -61,7 +74,7 @@ class TriageWorker:
         if self._task is not None:
             return
         self._consumer = AIOKafkaConsumer(
-            UNIFIED_TOPIC,
+            IDENTIFIED_TOPIC,
             bootstrap_servers=settings.kafka_brokers,
             group_id=settings.kafka_consumer_group,
             enable_auto_commit=False,
@@ -77,7 +90,7 @@ class TriageWorker:
         await self._producer.start()
         self._task = asyncio.create_task(self._run(), name="triage-worker")
         log.info("triage_worker_started", brokers=settings.kafka_brokers,
-                 group=settings.kafka_consumer_group, topic=UNIFIED_TOPIC)
+                 group=settings.kafka_consumer_group, topic=IDENTIFIED_TOPIC)
 
     async def stop(self) -> None:
         self._stopping.set()
@@ -118,14 +131,18 @@ class TriageWorker:
         set_trace_id(trace_id)
         correlation_id = str(envelope.get("correlation_id") or uuid.uuid4())
         causation_id = envelope.get("event_id")
+        # occurred_at is the real-world receipt time; propagate it so the touch
+        # ticket-svc materialises keeps the original timestamp.
+        occurred_at = envelope.get("occurred_at")
 
         payload = envelope.get("payload") or {}
-        ticket_id = payload.get("ticket_id")
+        raw_event_id = payload.get("raw_event_id")
         customer_id = payload.get("customer_id")
-        text = payload.get("content_text")
-        if not (ticket_id and isinstance(text, str) and text):
-            log.warning("triage_event_missing_fields",
-                        has_ticket=bool(ticket_id), has_text=bool(text))
+        # Pre-ticket: the identified event has no ticket_id, and the text field
+        # is raw_content_text (fallback content_text for older producers).
+        text = payload.get("raw_content_text") or payload.get("content_text")
+        if not (isinstance(text, str) and text):
+            log.warning("triage_event_missing_fields", raw_event_id=raw_event_id)
             return
 
         try:
@@ -137,69 +154,84 @@ class TriageWorker:
                 )
             )
         except Exception:  # noqa: BLE001 — never poison-pill the worker
-            log.exception("triage_classify_failed", ticket_id=ticket_id, trace_id=trace_id)
+            log.exception("triage_classify_failed", raw_event_id=raw_event_id, trace_id=trace_id)
             return
 
-        # Compute dedup decision BEFORE publishing so the event carries the
-        # §3 merge_decision and ticket-svc can apply it atomically with the
-        # triage write. Rules 1 + 2 (DB-only) run first — top wins; only on
-        # no-match do we spend an embed + Qdrant search on Rule 3 (cosine).
+        # Compute the dedup decision BEFORE publishing so the event carries the
+        # §3 merge_decision and ticket-svc materialises atomically. Rules 1 + 2
+        # (DB-only) run first — top wins; only on no-match do we spend an embed
+        # + Qdrant search on Rule 3 (cosine).
         intent_vec: list[float] | None = None
         merge_decision: dict[str, Any] | None = None
         if customer_id:
-            # Rules 1 + 2 — explicit reference + channel thread.
+            # Rules 1 + 2 — explicit reference + channel thread. No ticket_id
+            # to self-exclude (the ticket doesn't exist yet).
             if self._db_pool is not None:
                 try:
                     merge_decision = await evaluate_pre_cosine(
                         pool=self._db_pool,
-                        ticket_id=str(ticket_id),
                         customer_id=str(customer_id),
                         content_text=text,
                         external_thread_id=payload.get("external_thread_id") or None,
+                        channel=payload.get("channel"),
                     )
                 except Exception:  # noqa: BLE001
-                    log.exception("dedup_rules_pre_cosine_failed", ticket_id=ticket_id)
+                    log.exception("dedup_rules_pre_cosine_failed", raw_event_id=raw_event_id)
 
-            # Rule 3 — intent-vector cosine. Skipped when a higher-precedence
-            # rule already fired (top wins, Ops Spec §3).
-            if merge_decision is None:
+            # Embed when this message will become a NEW ticket — i.e. no rule
+            # fired (None) OR rule fired 'related' (>30d re-contact → new ticket).
+            # The vector is then carried for the indexer. merge_into/reopen are
+            # follow-ups onto an existing ticket — no new ticket, no index, so
+            # skip the embed. On the None path the vector also feeds Rule 3.
+            action = (merge_decision or {}).get("action")
+            if merge_decision is None or action == "related":
                 try:
                     intent_text = _intent_text(result)
                     emb = get_embedding_provider()
                     vectors = await emb.embed([intent_text])
                     if vectors:
                         intent_vec = vectors[0]
-                        if self._qdrant is not None:
+                        if merge_decision is None and self._qdrant is not None:
                             merge_decision = await self._compute_merge_decision(
-                                ticket_id=str(ticket_id),
                                 customer_id=str(customer_id),
                                 vector=intent_vec,
+                                this_category=result.category,
                             )
                 except Exception:  # noqa: BLE001
-                    log.exception("dedup_compute_failed", ticket_id=ticket_id)
+                    log.exception("dedup_compute_failed", raw_event_id=raw_event_id)
+
+        # NB: cosine candidate validation (parent must be active, category guard,
+        # cross-category → child_of) happens inside _compute_merge_decision, which
+        # walks the hits best-first and returns the first VALID parent — so a top
+        # hit that is resolved or a cross-category false positive no longer kills
+        # the merge; the next active same-category hit is used instead.
 
         out_event = self._build_envelope(
-            ticket_id=str(ticket_id),
+            payload=payload,
+            text=text,
+            customer_id=customer_id,
+            occurred_at=occurred_at,
             result=result,
             trace_id=trace_id,
             correlation_id=correlation_id,
             causation_id=causation_id,
             merge_decision=merge_decision,
+            intent_vector=intent_vec,
         )
 
         try:
             await self._producer.send_and_wait(
-                TRIAGED_TOPIC,
+                CLASSIFIED_TOPIC,
                 value=json.dumps(out_event).encode("utf-8"),
-                key=str(ticket_id).encode("utf-8"),
+                key=str(raw_event_id or "").encode("utf-8"),
             )
         except KafkaError:
-            log.exception("triage_publish_failed", ticket_id=ticket_id, trace_id=trace_id)
+            log.exception("classified_publish_failed", raw_event_id=raw_event_id, trace_id=trace_id)
             return
 
         log.info(
-            "triage_published",
-            ticket_id=ticket_id,
+            "classified_published",
+            raw_event_id=raw_event_id,
             trace_id=trace_id,
             primary_intent=result.primary_intent,
             resolution_class=result.resolution_class,
@@ -207,135 +239,216 @@ class TriageWorker:
             rbi_reportable=result.rbi_reportable,
             confidence=result.confidence,
             merge_action=(merge_decision or {}).get("action"),
+            has_vector=intent_vec is not None,
         )
-
-        # Upsert AFTER publishing so this ticket's own vector doesn't pollute
-        # the search above. Non-fatal — a failed upsert just means future
-        # dedup won't find this ticket via cosine.
-        if intent_vec is not None and self._qdrant is not None and customer_id:
-            try:
-                await self._qdrant.upsert_ticket(
-                    ticket_id=str(ticket_id),
-                    customer_id=str(customer_id),
-                    intent_vector=intent_vec,
-                    primary_intent=result.primary_intent,
-                    category=result.category,
-                    status="open",
-                )
-            except Exception:  # noqa: BLE001
-                log.exception("qdrant_indexing_failed", ticket_id=ticket_id)
+        # No Qdrant upsert here — the ticket doesn't exist yet. ai-service's
+        # indexer upserts post-materialise (keyed by the real ticket_id) using
+        # the intent_vector carried on this event.
 
     # ----- Dedup decision ---------------------------------------------------
 
     async def _compute_merge_decision(
         self,
         *,
-        ticket_id: str,
         customer_id: str,
         vector: list[float],
+        this_category: str,
     ) -> dict[str, Any] | None:
-        """Apply Ops Spec §3 cosine bands to the top Qdrant hit.
+        """Pick the best VALID dedup parent (Ops Spec §3 cosine bands).
 
-        Returns None when there's no acceptable candidate (caller treats as
-        rule 6 — keep as new ticket).
+        Walks the cosine hits best-first and returns the first candidate that is
+        an ACTIVE same-customer ticket — validated against Postgres, because the
+        Qdrant point keeps status='open' forever (it is never tombstoned on
+        resolve/close). So a top hit that is already resolved no longer kills the
+        merge: we skip it and try the next hit. A ≥0.85 cross-category hit is an
+        over-merge false positive (a P0 fraud can score 0.86 vs a balance query)
+        and is skipped; a 0.55–0.85 hit links as child_of (same OR cross category
+        = a related complaint, rule 4/5).
+
+        Returns None when no hit qualifies (caller keeps it as a new ticket).
         """
         assert self._qdrant is not None
+        # No exclude — this message has no ticket_id yet (pre-create).
         hits = await self._qdrant.find_similar_open(
             vector=vector,
             customer_id=customer_id,
             within_days=14,
-            limit=3,
-            exclude_ticket_id=ticket_id,
+            # Fetch a few extra: stale resolved points (the Qdrant payload is
+            # never tombstoned) can crowd the top, and we skip them to reach the
+            # active candidate beneath.
+            limit=5,
         )
         if not hits:
-            log.info("dedup_search_no_hits", ticket_id=ticket_id, customer_id=customer_id)
+            log.info("dedup_search_no_hits", customer_id=customer_id)
             return None
         top = hits[0]
-        score = float(top["score"])
-        parent = str(top["payload"].get("ticket_id")) if top["payload"].get("ticket_id") else None
         log.info(
             "dedup_search_top",
-            ticket_id=ticket_id,
             customer_id=customer_id,
-            top_score=score,
-            top_parent=parent,
+            top_score=float(top["score"]),
+            top_parent=(str(top["payload"].get("ticket_id")) if top["payload"].get("ticket_id") else None),
             n_hits=len(hits),
         )
-        if not parent:
-            return None
-        if score >= 0.85:
-            return {
-                "action": "merge_into",
-                "parent_ticket_id": parent,
-                "cosine_score": score,
-                "rationale": "intent vector cosine ≥ 0.85 with open same-customer ticket within 14d (Ops Spec §3 rule 3)",
-            }
-        if score >= 0.55:
+
+        # Hits are score-descending. Take the first one that survives validation.
+        for hit in hits:
+            parent = str(hit["payload"].get("ticket_id")) if hit["payload"].get("ticket_id") else None
+            score = float(hit["score"])
+            if not parent or score < 0.55:
+                continue  # below the dedup floor — and nothing after scores higher
+
+            parent_cat, parent_status = await self._parent_state(parent)
+            # "OPEN tickets only" — skip a resolved/closed/merged parent, try next.
+            if parent_status is not None and parent_status not in _ACTIVE_STATUSES:
+                log.info(
+                    "dedup_parent_not_active_skipped",
+                    customer_id=customer_id, parent_ticket_id=parent,
+                    parent_status=parent_status, score=score,
+                )
+                continue
+
+            if score >= 0.85:
+                # merge_into ABSORBS — only safe within the same category. A
+                # cross-category high-cosine hit is a false positive; skip it.
+                if parent_cat and parent_cat != this_category:
+                    log.info(
+                        "dedup_category_mismatch_skipped",
+                        customer_id=customer_id, parent_ticket_id=parent,
+                        parent_category=parent_cat, this_category=this_category, score=score,
+                    )
+                    continue
+                return {
+                    "action": "merge_into",
+                    "parent_ticket_id": parent,
+                    "cosine_score": score,
+                    "rationale": "intent vector cosine ≥ 0.85 with an open same-customer ticket within 14d (Ops Spec §3 rule 3)",
+                }
+
+            # 0.55–0.85 partial overlap.
+            #   cross-category → `related`: a distinct-category complaint (e.g. a
+            #     upi_dispute vs a general_query) must stay its own VISIBLE queue
+            #     item — child_of hides it (the list filters parent_ticket_id IS
+            #     NULL), which buries a financial dispute under an unrelated parent.
+            #     related_ticket_id keeps the 360-view association without hiding.
+            #     NOTE: deviates from Ops Spec §3 Rule 5 (which says child_of);
+            #     spec needs updating to match.
+            #   same-category → child_of (a sub-issue of the same complaint; rolls
+            #     up under the parent, Ops Spec §3 rule 4/5).
+            if parent_cat and parent_cat != this_category:
+                log.info(
+                    "dedup_cross_category_related",
+                    customer_id=customer_id, parent_ticket_id=parent,
+                    parent_category=parent_cat, this_category=this_category, score=score,
+                )
+                return {
+                    "action": "related",
+                    "parent_ticket_id": parent,
+                    "cosine_score": score,
+                    "rationale": (
+                        "cosine 0.55–0.85 cross-category → related "
+                        "(deviates from Ops Spec §3 Rule 5 child_of)"
+                    ),
+                }
             return {
                 "action": "child_of",
                 "parent_ticket_id": parent,
                 "cosine_score": score,
-                "rationale": "intent vector cosine 0.55–0.85 with open same-customer ticket (Ops Spec §3 rule 4/5)",
+                "rationale": "cosine 0.55–0.85 same-category → child_of (Ops Spec §3 rule 4/5)",
             }
         return None
+
+    async def _parent_state(self, parent_id: str) -> tuple[str | None, str | None]:
+        """(category, status) for a candidate parent, or (None, None) if it can't
+        be read — the source-of-truth check behind dedup candidate validation."""
+        if self._db_pool is None:
+            return None, None
+        try:
+            async with self._db_pool.acquire() as conn:
+                prow = await conn.fetchrow(
+                    "SELECT category, status FROM tickets WHERE id = $1::uuid", parent_id
+                )
+            if prow is None:
+                return None, None
+            return prow["category"], prow["status"]
+        except Exception:  # noqa: BLE001
+            log.exception("dedup_parent_lookup_failed", parent_ticket_id=parent_id)
+            return None, None
 
     # ----- Envelope ----------------------------------------------------------
 
     def _build_envelope(
         self,
         *,
-        ticket_id: str,
+        payload: dict[str, Any],
+        text: str,
+        customer_id: Any,
+        occurred_at: Any,
         result: Any,
         trace_id: str,
         correlation_id: str,
         causation_id: Any,
         merge_decision: dict[str, Any] | None = None,
+        intent_vector: list[float] | None = None,
     ) -> dict[str, Any]:
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        # occurred_at = original receipt (propagated) so the materialised touch
+        # keeps the real timestamp; produced_at = now (when we classified).
+        occurred = str(occurred_at) if occurred_at else now
+        out_payload: dict[str, Any] = {
+            "raw_event_id": payload.get("raw_event_id"),
+            "customer_id": str(customer_id) if customer_id else None,
+            "channel": payload.get("channel"),
+            "content_text": text,
+            "external_thread_id": payload.get("external_thread_id"),
+            "received_at": occurred,
+            "language_hint": payload.get("language_hint"),
+            "raw_metadata": payload.get("raw_metadata"),
+            "attachments": payload.get("attachments") or [],
+            "classification": {
+                "category": result.category,
+                "primary_intent": result.primary_intent,
+                "secondary_intents": result.secondary_intents,
+                "resolution_class": result.resolution_class,
+                "sub_category": result.sub_category,
+                "product": result.product,
+                "severity": result.severity,
+                "sentiment": result.sentiment,
+                "urgency_score": result.urgency_score,
+                "key_issues": result.key_issues,
+                "entities": result.entities,
+            },
+            "kind": result.kind,
+            "rbi_reportable": result.rbi_reportable,
+            "rbi_reporting_reason": result.rbi_reporting_reason,
+            "root_cause_hypothesis": result.root_cause_hypothesis,
+            "confidence": result.confidence,
+            "rationale": result.rationale,
+            "detected_language": result.detected_language,
+            "model_fingerprint": {
+                "model_name": result.model_fingerprint.model_name,
+                "model_version": result.model_fingerprint.model_version,
+                "prompt_version": result.model_fingerprint.prompt_version,
+                "provider": result.model_fingerprint.provider,
+            },
+        }
+        if intent_vector is not None:
+            out_payload["intent_vector"] = intent_vector
+        if merge_decision is not None:
+            out_payload["merge_decision"] = merge_decision
         envelope: dict[str, Any] = {
             "event_id": str(uuid.uuid4()),
             "event_type": EVENT_TYPE,
             "schema_version": SCHEMA_VERSION,
-            "occurred_at": now,
+            "occurred_at": occurred,
             "produced_at": now,
             "produced_by": SERVICE_NAME,
             "trace_id": trace_id,
             "correlation_id": correlation_id,
             "tenant_id": settings.tenant_id,
-            "payload": {
-                "ticket_id": ticket_id,
-                "triage_id": str(result.triage_id),
-                "classification": {
-                    "category": result.category,
-                    "primary_intent": result.primary_intent,
-                    "secondary_intents": result.secondary_intents,
-                    "resolution_class": result.resolution_class,
-                    "sub_category": result.sub_category,
-                    "product": result.product,
-                    "severity": result.severity,
-                    "sentiment": result.sentiment,
-                    "urgency_score": result.urgency_score,
-                    "key_issues": result.key_issues,
-                    "entities": result.entities,
-                },
-                "rbi_reportable": result.rbi_reportable,
-                "rbi_reporting_reason": result.rbi_reporting_reason,
-                "root_cause_hypothesis": result.root_cause_hypothesis,
-                "confidence": result.confidence,
-                "rationale": result.rationale,
-                "detected_language": result.detected_language,
-                "model_fingerprint": {
-                    "model_name": result.model_fingerprint.model_name,
-                    "model_version": result.model_fingerprint.model_version,
-                    "prompt_version": result.model_fingerprint.prompt_version,
-                    "provider": result.model_fingerprint.provider,
-                },
-            },
+            "payload": out_payload,
         }
         if causation_id:
             envelope["causation_id"] = str(causation_id)
-        if merge_decision is not None:
-            envelope["payload"]["merge_decision"] = merge_decision
         return envelope
 
 

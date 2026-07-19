@@ -83,24 +83,33 @@ paired AS (
       JOIN rows r ON r.cif = ic.cif
 ),
 ins_phone AS (
-    INSERT INTO identities (customer_id, type, value, source, verified_at)
-    SELECT customer_id, 'phone', phone, 'demo_seed', NOW()
+    INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+    SELECT customer_id, 'phone',
+           pgp_sym_encrypt(phone, current_setting('app.enc_key')),
+           hmac(phone, current_setting('app.enc_key'), 'sha256'),
+           'demo_seed', NOW()
       FROM paired
-    ON CONFLICT (type, value) DO NOTHING
+    ON CONFLICT (customer_id, type, value_bidx) DO NOTHING
     RETURNING 1
 ),
 ins_email AS (
-    INSERT INTO identities (customer_id, type, value, source, verified_at)
-    SELECT customer_id, 'email', email, 'demo_seed', NOW()
+    INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+    SELECT customer_id, 'email',
+           pgp_sym_encrypt(email, current_setting('app.enc_key')),
+           hmac(email, current_setting('app.enc_key'), 'sha256'),
+           'demo_seed', NOW()
       FROM paired WHERE email IS NOT NULL
-    ON CONFLICT (type, value) DO NOTHING
+    ON CONFLICT (customer_id, type, value_bidx) DO NOTHING
     RETURNING 1
 ),
 ins_vpa AS (
-    INSERT INTO identities (customer_id, type, value, source, verified_at)
-    SELECT customer_id, 'vpa', vpa, 'demo_seed', NOW()
+    INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+    SELECT customer_id, 'vpa',
+           pgp_sym_encrypt(vpa, current_setting('app.enc_key')),
+           hmac(vpa, current_setting('app.enc_key'), 'sha256'),
+           'demo_seed', NOW()
       FROM paired WHERE vpa IS NOT NULL
-    ON CONFLICT (type, value) DO NOTHING
+    ON CONFLICT (customer_id, type, value_bidx) DO NOTHING
     RETURNING 1
 )
 SELECT

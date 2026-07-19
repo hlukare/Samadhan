@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"net/http"
 	"os"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"samadhan/backend/internal/contracts/events"
 	"samadhan/backend/internal/db"
 	"samadhan/backend/internal/dispatch"
 	"samadhan/backend/internal/dispatch/channels"
@@ -37,6 +39,21 @@ const (
 	shutdownTimeout = 30 * time.Second
 	readHeaderLimit = 5 * time.Second
 )
+
+// requireInternalToken gates the dispatch endpoint on a shared secret supplied
+// in the X-Internal-Token header. Constant-time compare so a wrong token leaks
+// no timing signal.
+func requireInternalToken(token string, next http.HandlerFunc) http.HandlerFunc {
+	want := []byte(token)
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := []byte(r.Header.Get("X-Internal-Token"))
+		if subtle.ConstantTimeCompare(got, want) != 1 {
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "")
+			return
+		}
+		next(w, r)
+	}
+}
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(),
@@ -78,7 +95,19 @@ func main() {
 			"channels": registry.Names(),
 		})
 	})
-	mux.HandleFunc("POST /v1/internal/dispatch", dispatch.NewHTTPHandler(svc))
+	// The dispatch endpoint can send a final reply to a customer and resolve a
+	// ticket — it is the trust boundary, not an open internal port. Require a
+	// shared secret the gateway forwards on every call. Fail-open only when the
+	// token is unset (logged loudly) so a dev who hasn't set it isn't bricked;
+	// docker-compose sets a default so the deployed path is always authenticated.
+	dispatchHandler := dispatch.NewHTTPHandler(svc)
+	if token := os.Getenv("INTERNAL_DISPATCH_TOKEN"); token != "" {
+		dispatchHandler = requireInternalToken(token, dispatchHandler)
+		logger.Info().Msg("internal dispatch endpoint: token auth enabled")
+	} else {
+		logger.Warn().Msg("INTERNAL_DISPATCH_TOKEN unset — internal dispatch endpoint is UNAUTHENTICATED")
+	}
+	mux.HandleFunc("POST /v1/internal/dispatch", dispatchHandler)
 	handler := httpx.RequestID(httpx.Recovery(httpx.AccessLog(logger)(mux)))
 
 	srv := &http.Server{
@@ -112,6 +141,52 @@ func main() {
 		}
 	})
 
+	// ---- Intake receipt (two-stage ack, stage 1) -------------------------
+	// Instant numberless "we've received it" on complaints.identified, before
+	// triage/materialise. StartFromLatest so a fresh deploy never replays
+	// history and receipt-spams past customers.
+	receiptH := &intakeReceiptHandler{pool: pool, registry: registry, logger: &logger}
+	receiptCons := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:     kcfg.Brokers,
+		GroupID:     "notification-dispatcher-intake-receipt",
+		Topic:       events.TopicComplaintsIdentified,
+		StartOffset: kafka.StartFromLatest,
+	}, receiptH.handle)
+	defer func() {
+		if err := receiptCons.Close(); err != nil {
+			logger.Error().Err(err).Msg("intake-receipt consumer close")
+		}
+	}()
+	wg.Go(func() {
+		logger.Info().Msg("consuming complaints.identified.v1 (intake receipt)")
+		if err := receiptCons.Run(log.WithLogger(ctx, logger)); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error().Err(err).Msg("intake-receipt consumer stopped unexpectedly")
+			cancel()
+		}
+	})
+
+	// ---- Conversation replies (ticketless: chit-chat / request / OTP / balance)
+	// Sends customer-keyed and records the outbound touch on the conversation.
+	convReplyH := &conversationReplyHandler{pool: pool, registry: registry, logger: &logger}
+	convReplyCons := kafka.NewConsumer(kafka.ConsumerConfig{
+		Brokers:     kcfg.Brokers,
+		GroupID:     "notification-dispatcher-conversation-reply",
+		Topic:       events.TopicConversationReplyReady,
+		StartOffset: kafka.StartFromLatest,
+	}, convReplyH.handle)
+	defer func() {
+		if err := convReplyCons.Close(); err != nil {
+			logger.Error().Err(err).Msg("conversation-reply consumer close")
+		}
+	}()
+	wg.Go(func() {
+		logger.Info().Msg("consuming conversation.reply.ready.v1")
+		if err := convReplyCons.Run(log.WithLogger(ctx, logger)); err != nil && !errors.Is(err, context.Canceled) {
+			logger.Error().Err(err).Msg("conversation-reply consumer stopped unexpectedly")
+			cancel()
+		}
+	})
+
 	<-ctx.Done()
 	logger.Info().Msg("shutdown signal received")
 
@@ -138,15 +213,31 @@ func buildChannelRegistry(logger zerolog.Logger) (*channels.Registry, error) {
 		emailAddr = "mailpit:1025"
 	}
 	emailFrom := strings.TrimSpace(os.Getenv("SMTP_FROM"))
+	emailUser := strings.TrimSpace(os.Getenv("SMTP_USER"))
 	email, err := channels.NewEmail(channels.EmailConfig{
 		Addr: emailAddr,
 		From: emailFrom,
+		User: emailUser,
+		Pass: os.Getenv("SMTP_PASS"),
 	})
 	if err != nil {
 		return nil, err
 	}
 	reg.Register("email", email)
-	logger.Info().Str("smtp_addr", emailAddr).Msg("email adapter ready")
+	logger.Info().Str("smtp_addr", emailAddr).Bool("smtp_auth", emailUser != "").Msg("email adapter ready")
+
+	// Telegram is real when TELEGRAM_BOT_TOKEN is set; otherwise unregistered
+	// (sends on that channel fail closed, same as any other absent adapter).
+	if tok := strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")); tok != "" {
+		tg, err := channels.NewTelegram(channels.TelegramConfig{BotToken: tok})
+		if err != nil {
+			return nil, err
+		}
+		reg.Register("telegram", tg)
+		logger.Info().Msg("telegram adapter: real Bot API")
+	} else {
+		logger.Info().Msg("telegram adapter: disabled (set TELEGRAM_BOT_TOKEN to enable)")
+	}
 	return reg, nil
 }
 

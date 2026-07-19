@@ -18,6 +18,9 @@
 ├── docs/
 │   ├── SAMADHAN-Master-Plan.md     ← business + architecture (21 sections, READ FIRST)
 │   ├── SAMADHAN-Operations-Spec.md ← runtime authority: ingest → dedup → triage → route → resolve rules + 10 case flows
+│   ├── SAMADHAN-System-Guide.md    ← presentation walkthrough: every flow (why/how/usage) + architecture + screen guide + demo script
+│   ├── SAMADHAN-Known-Gaps.md      ← honest audit: real vs mock vs incomplete vs bug, with file:line + demo framing
+│   ├── SAMADHAN-Competitive-Analysis.md ← practicality/usability + PS-compliance + gaps vs banking/CRM/Gen-AI systems (RBI FREE-AI, RB-IOS)
 │   ├── CONVENTIONS.md              ← universal rules + index to language docs
 │   └── conventions/
 │       ├── go.md                   ← Go service patterns (Dev A)

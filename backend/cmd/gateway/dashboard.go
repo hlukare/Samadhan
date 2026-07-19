@@ -149,23 +149,27 @@ WITH now_t AS (SELECT NOW() AS n),
 opened_24h AS (
     SELECT COUNT(*) AS c FROM tickets, now_t
      WHERE opened_at >= n - INTERVAL '24 hours'
-       AND deleted_at IS NULL),
+       AND deleted_at IS NULL
+       AND kind = 'complaint'),   -- design §4: requests (queries) are not complaints
 opened_48h AS (
     SELECT COUNT(*) AS c FROM tickets, now_t
      WHERE opened_at >= n - INTERVAL '48 hours'
        AND opened_at <  n - INTERVAL '24 hours'
-       AND deleted_at IS NULL),
+       AND deleted_at IS NULL
+       AND kind = 'complaint'),
 resolved_24h AS (
     SELECT COUNT(*) AS c FROM tickets, now_t
      WHERE resolved_at IS NOT NULL
        AND resolved_at >= n - INTERVAL '24 hours'
-       AND deleted_at IS NULL),
+       AND deleted_at IS NULL
+       AND kind = 'complaint'),
 resolved_48h AS (
     SELECT COUNT(*) AS c FROM tickets, now_t
      WHERE resolved_at IS NOT NULL
        AND resolved_at >= n - INTERVAL '48 hours'
        AND resolved_at <  n - INTERVAL '24 hours'
-       AND deleted_at IS NULL),
+       AND deleted_at IS NULL
+       AND kind = 'complaint'),
 awaiting_triage AS (
     SELECT COUNT(*) AS c FROM tickets
      WHERE status = 'open'
@@ -191,6 +195,7 @@ class_split AS (
       , now_t
      WHERE t.opened_at >= n - INTERVAL '24 hours'
        AND t.deleted_at IS NULL
+       AND t.kind = 'complaint'
      GROUP BY cc.resolution_class),
 auto_resolved AS (
     SELECT COUNT(*) AS c FROM tickets t
@@ -199,7 +204,8 @@ auto_resolved AS (
      WHERE t.resolved_at IS NOT NULL
        AND t.resolved_at >= n - INTERVAL '24 hours'
        AND cc.resolution_class = 'A'
-       AND t.deleted_at IS NULL)
+       AND t.deleted_at IS NULL
+       AND t.kind = 'complaint')
 SELECT
     (SELECT c FROM opened_24h),
     (SELECT c FROM opened_48h),
@@ -240,6 +246,7 @@ opened AS (
       FROM tickets
      WHERE opened_at >= date_trunc('hour', NOW()) - INTERVAL '23 hours'
        AND deleted_at IS NULL
+       AND kind = 'complaint'
      GROUP BY 1
 ),
 resolved AS (
@@ -248,6 +255,7 @@ resolved AS (
      WHERE resolved_at IS NOT NULL
        AND resolved_at >= date_trunc('hour', NOW()) - INTERVAL '23 hours'
        AND deleted_at IS NULL
+       AND kind = 'complaint'
      GROUP BY 1
 )
 SELECT
@@ -280,7 +288,7 @@ func loadSLAAtRisk(ctx context.Context, pool *pgxpool.Pool, out *[]slaAtRiskRow)
 	const q = `
 SELECT t.id::text, t.ticket_no, t.status, t.severity,
        t.category, cc.display_name AS category_label,
-       (SELECT i.value FROM identities i
+       (SELECT pgp_sym_decrypt(i.value_enc, current_setting('app.enc_key')) FROM identities i
          WHERE i.customer_id = t.customer_id AND i.type = 'phone'
          LIMIT 1) AS customer_phone,
        q.name AS queue_name, b.code AS branch_code,

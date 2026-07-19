@@ -125,7 +125,7 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 			Email:    claims.Email,
 		}
 		if v.pool != nil {
-			roles, err := v.lookupRoles(r.Context(), user.Username)
+			roles, err := v.lookupRoles(r.Context(), user.Email, user.Username)
 			if err != nil {
 				// Role lookup failure is fail-closed: better to refuse the
 				// request than to silently grant fewer permissions than the
@@ -135,6 +135,13 @@ func (v *Verifier) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			user.Roles = roles
+			// Authenticated but unprovisioned (e.g. a self-service Auth0
+			// account) holds no roles. Reject here rather than serve an
+			// empty shell — access requires a users+user_roles row.
+			if len(roles) == 0 {
+				httpx.WriteError(w, http.StatusForbidden, "no_role", "")
+				return
+			}
 		}
 		ctx := context.WithValue(r.Context(), userKey{}, user)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -149,15 +156,18 @@ func emailLocalPart(addr string) string {
 	return ""
 }
 
-// lookupRoles returns the set of role names granted to username. Empty slice
-// is a valid result (user exists but holds no roles).
-func (v *Verifier) lookupRoles(ctx context.Context, username string) ([]string, error) {
+// lookupRoles returns the set of role names granted to a caller. The real key
+// is the email (unique, always present for Auth0/AD logins); the username is a
+// fallback for the dev password-grant path, whose token ships a short handle
+// (e.g. "agent") and no email. Empty slice is valid (user holds no roles).
+func (v *Verifier) lookupRoles(ctx context.Context, email, username string) ([]string, error) {
 	rows, err := v.pool.Query(ctx, `
 		SELECT r.name
 		  FROM users u
 		  JOIN user_roles ur ON ur.user_id = u.id
 		  JOIN roles r       ON r.id      = ur.role_id
-		 WHERE u.username = $1`, username)
+		 WHERE (($1 <> '' AND lower(u.email) = lower($1)) OR u.username = $2)
+		   AND u.status = 'active' AND u.deleted_at IS NULL`, email, username)
 	if err != nil {
 		return nil, fmt.Errorf("query user_roles: %w", err)
 	}

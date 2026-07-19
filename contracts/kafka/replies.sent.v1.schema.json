@@ -21,7 +21,7 @@
             "outbound_message_id": { "type": "string", "format": "uuid" },
             "channel": {
               "type": "string",
-              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter"]
+              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter", "telegram"]
             },
             "external_message_id": {
               "type": ["string", "null"],

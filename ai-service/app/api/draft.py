@@ -23,6 +23,11 @@ router = APIRouter()
 
 class DraftRequest(BaseModel):
     ticket_id: uuid.UUID = Field(..., description="Ticket UUID to draft a reply for.")
+    instruction: str | None = Field(
+        default=None,
+        description="Optional resolution-template intent — when set, the LLM writes "
+        "the reply body for that intent instead of the static category body.",
+    )
 
 
 class DraftCitation(BaseModel):
@@ -66,7 +71,9 @@ async def draft(
     x_request_id: str | None = Header(default=None, alias="X-Request-Id"),
     svc: DrafterService = Depends(_service),
 ) -> DraftResponse:
-    outcome = await svc.draft_for_ticket(ticket_id=body.ticket_id)
+    outcome = await svc.draft_for_ticket(
+        ticket_id=body.ticket_id, instruction=body.instruction
+    )
     if outcome is None:
         raise HTTPException(
             status_code=404,

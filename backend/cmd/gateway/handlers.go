@@ -3,7 +3,10 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -59,6 +62,7 @@ type ticketRow struct {
 	ID              string    `json:"id"`
 	TicketNo        string    `json:"ticket_no"`
 	Status          string    `json:"status"`
+	Kind            string    `json:"kind"` // design §4: complaint | request
 	Category        *string   `json:"category"`
 	CategoryLabel   *string   `json:"category_label"`
 	ResolutionClass *string   `json:"resolution_class"`
@@ -67,6 +71,7 @@ type ticketRow struct {
 	Sentiment       *string   `json:"sentiment"`
 	RBIReportable   bool      `json:"rbi_reportable"`
 	OpenedAt        time.Time `json:"opened_at"`
+	CustomerID      *string   `json:"customer_id"`
 	CustomerPhone   *string   `json:"customer_phone"`
 	CustomerTier    *string   `json:"customer_tier"`
 	QueueName       *string   `json:"queue_name"`
@@ -121,42 +126,139 @@ type auditEventRow struct {
 	ThisHash   string           `json:"this_hash"`
 }
 
+// ticketSortColumns whitelists the sort keys the queue UI exposes → safe SQL
+// expressions. Anything not in the map falls back to opened_at, so no caller
+// input ever reaches the ORDER BY clause verbatim.
+var ticketSortColumns = map[string]string{
+	"opened_at":        "t.opened_at",
+	"ticket_no":        "t.ticket_no",
+	"severity":         "t.severity", // P0..P4 sort lexically the same as by rank
+	"status":           "t.status",
+	"category":         "COALESCE(cc.display_name, t.category)",
+	"resolution_class": "cc.resolution_class",
+}
+
+const defaultTicketPageSize = 25
+
 func handleListTickets(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
-		// Hide merged + child tickets from the queue; parent rolls them up.
-		rows, err := pool.Query(ctx, `
-			SELECT t.id::text,
-			       t.ticket_no,
-			       t.status,
-			       t.category,
-			       cc.display_name      AS category_label,
-			       cc.resolution_class  AS resolution_class,
-			       t.product,
-			       t.severity,
-			       t.sentiment,
-			       t.rbi_reportable,
-			       t.opened_at,
-			       (SELECT i.value
-			          FROM identities i
-			         WHERE i.customer_id = t.customer_id
-			           AND i.type = 'phone'
+		q := r.URL.Query()
+		role := effectiveRole(r)
+
+		// Filter pushdown — same WHERE feeds both the count and the page query
+		// so the total stays consistent with what's filtered. Hide merged +
+		// child tickets; the parent rolls them up.
+		where := []string{
+			"t.deleted_at IS NULL",
+			"t.parent_ticket_id IS NULL",
+			"t.status <> 'merged'",
+		}
+		args := []any{}
+		add := func(clause string, val any) {
+			args = append(args, val)
+			where = append(where, fmt.Sprintf(clause, len(args)))
+		}
+		if v := q.Get("status"); v != "" {
+			add("t.status = $%d", v)
+		}
+		if v := strings.TrimSpace(q.Get("customer_id")); v != "" {
+			add("t.customer_id = $%d::uuid", v)
+		}
+		if v := q.Get("class"); v != "" {
+			add("cc.resolution_class = $%d", v)
+		}
+		if v := q.Get("severity"); v != "" {
+			add("t.severity = $%d", v)
+		}
+		if v := q.Get("queue_scope"); v != "" {
+			add("q.scope = $%d", v)
+		}
+		if q.Get("rbi") == "true" {
+			where = append(where, "t.rbi_reportable = true")
+		}
+		if q.Get("incident") == "true" {
+			where = append(where, "t.incident_id IS NOT NULL")
+		}
+		if v := strings.TrimSpace(q.Get("search")); v != "" {
+			// Non-PII fields are always searchable. Name + phone are gated on
+			// the role being allowed to SEE them — otherwise the search box is
+			// an oracle for confirming masked values the caller can't read
+			// (e.g. an agent typing a full phone to verify it exists). §11.1.
+			ors := []string{
+				"t.ticket_no ILIKE $%[1]d",
+				"cc.display_name ILIKE $%[1]d",
+				"t.category ILIKE $%[1]d",
+			}
+			if pii.CanSeeUnmaskedCustomerName(role) {
+				ors = append(ors, "cust.name ILIKE $%[1]d")
+			}
+			if pii.CanSeeUnmaskedPhone(role) {
+				ors = append(ors, "EXISTS(SELECT 1 FROM identities i2 WHERE "+
+					"i2.customer_id = t.customer_id AND i2.type = 'phone' "+
+					"AND i2.value ILIKE $%[1]d)")
+			}
+			add("("+strings.Join(ors, " OR ")+")", "%"+v+"%")
+		}
+		whereSQL := strings.Join(where, "\n   AND ")
+
+		from := `
+		  FROM tickets t
+		  LEFT JOIN complaint_categories cc ON cc.id = t.category_id
+		  LEFT JOIN customers cust          ON cust.id = t.customer_id
+		  LEFT JOIN agent_queues q          ON q.id = t.assigned_queue_id
+		  LEFT JOIN branches b              ON b.id = q.branch_id
+		 WHERE ` + whereSQL
+
+		var total int
+		if err := pool.QueryRow(ctx, "SELECT count(*)"+from, args...).Scan(&total); err != nil {
+			log.FromContext(ctx).Error().Err(err).Msg("count tickets")
+			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
+			return
+		}
+
+		// Sort + paginate. Sort key/dir come off a whitelist; page/size are
+		// clamped so a hostile or stale query can't ask for a huge offset.
+		sortCol, ok := ticketSortColumns[q.Get("sort")]
+		if !ok {
+			sortCol = "t.opened_at"
+		}
+		dir := "DESC"
+		if q.Get("dir") == "asc" {
+			dir = "ASC"
+		}
+		pageSize := defaultTicketPageSize
+		if n, err := strconv.Atoi(q.Get("page_size")); err == nil && n > 0 && n <= 100 {
+			pageSize = n
+		}
+		page := 1
+		if n, err := strconv.Atoi(q.Get("page")); err == nil && n > 1 {
+			page = n
+		}
+		pageCount := (total + pageSize - 1) / pageSize
+		if pageCount > 0 && page > pageCount {
+			page = pageCount
+		}
+		offset := (page - 1) * pageSize
+
+		dataSQL := fmt.Sprintf(`
+			SELECT t.id::text, t.ticket_no, t.status, t.kind, t.category,
+			       cc.display_name AS category_label,
+			       cc.resolution_class AS resolution_class,
+			       t.product, t.severity, t.sentiment, t.rbi_reportable, t.opened_at,
+			       t.customer_id::text AS customer_id,
+			       (SELECT pgp_sym_decrypt(i.value_enc, current_setting('app.enc_key')) FROM identities i
+			         WHERE i.customer_id = t.customer_id AND i.type = 'phone'
 			         LIMIT 1) AS customer_phone,
-			       cust.tier            AS customer_tier,
-			       q.name               AS queue_name,
-			       q.scope              AS queue_scope,
-			       b.code               AS branch_code,
-			       t.incident_id::text  AS incident_id
-			  FROM tickets t
-			  LEFT JOIN complaint_categories cc ON cc.id = t.category_id
-			  LEFT JOIN customers cust          ON cust.id = t.customer_id
-			  LEFT JOIN agent_queues q          ON q.id = t.assigned_queue_id
-			  LEFT JOIN branches b              ON b.id = q.branch_id
-			 WHERE t.deleted_at IS NULL
-			   AND t.parent_ticket_id IS NULL
-			   AND t.status <> 'merged'
-			 ORDER BY t.opened_at DESC
-			 LIMIT 50`)
+			       cust.tier AS customer_tier,
+			       q.name AS queue_name, q.scope AS queue_scope,
+			       b.code AS branch_code, t.incident_id::text AS incident_id
+			%s
+			 ORDER BY %s %s NULLS LAST, t.opened_at DESC
+			 LIMIT $%d OFFSET $%d`,
+			from, sortCol, dir, len(args)+1, len(args)+2)
+
+		rows, err := pool.Query(ctx, dataSQL, append(args, pageSize, offset)...)
 		if err != nil {
 			log.FromContext(ctx).Error().Err(err).Msg("query tickets")
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
@@ -164,14 +266,13 @@ func handleListTickets(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 		defer rows.Close()
 
-		role := effectiveRole(r)
-		tickets := make([]ticketRow, 0, 50)
+		tickets := make([]ticketRow, 0, pageSize)
 		for rows.Next() {
 			var t ticketRow
-			if err := rows.Scan(&t.ID, &t.TicketNo, &t.Status,
+			if err := rows.Scan(&t.ID, &t.TicketNo, &t.Status, &t.Kind,
 				&t.Category, &t.CategoryLabel, &t.ResolutionClass,
 				&t.Product, &t.Severity, &t.Sentiment, &t.RBIReportable,
-				&t.OpenedAt, &t.CustomerPhone,
+				&t.OpenedAt, &t.CustomerID, &t.CustomerPhone,
 				&t.CustomerTier, &t.QueueName, &t.QueueScope, &t.BranchCode,
 				&t.IncidentID); err != nil {
 				log.FromContext(ctx).Error().Err(err).Msg("scan ticket")
@@ -189,8 +290,11 @@ func handleListTickets(pool *pgxpool.Pool) http.HandlerFunc {
 		}
 
 		httpx.WriteJSON(w, http.StatusOK, map[string]any{
-			"tickets": tickets,
-			"count":   len(tickets),
+			"tickets":   tickets,
+			"count":     len(tickets),
+			"total":     total,
+			"page":      page,
+			"page_size": pageSize,
 		})
 	}
 }
@@ -199,6 +303,8 @@ func handleListTickets(pool *pgxpool.Pool) http.HandlerFunc {
 
 type ticketDetail struct {
 	ticketRow
+	CustomerName        *string           `json:"customer_name"`
+	CustomerCIF         *string           `json:"customer_cif"`
 	SubCategory         *string           `json:"sub_category"`
 	PrimaryLanguage     *string           `json:"primary_language"`
 	ParentTicketID      *string           `json:"parent_ticket_id"`
@@ -207,6 +313,7 @@ type ticketDetail struct {
 	AmbiguousIdentity   bool              `json:"ambiguous_identity"`
 	AssuranceTier       string            `json:"assurance_tier"`
 	Classification      *json.RawMessage  `json:"classification,omitempty"`
+	KeyIssues           *json.RawMessage  `json:"key_issues,omitempty"`
 	Confidence          *float64          `json:"confidence,omitempty"`
 	Rationale           *string           `json:"rationale,omitempty"`
 	RootCauseHypothesis *string           `json:"root_cause_hypothesis,omitempty"`
@@ -217,6 +324,10 @@ type ticketDetail struct {
 	Provider            *string           `json:"provider,omitempty"`
 	OpsActions          []opsActionRow    `json:"ops_actions"`
 	Children            []ticketLink      `json:"children"`
+	// Tickets that point at this one via related_ticket_id (cross-category
+	// partial-overlap links, Ops Spec §3 rule 5 / rule 6 re-contact). Reverse
+	// of the ticket's own related_ticket_id.
+	RelatedTickets      []ticketLink      `json:"related_tickets"`
 	Escalations         []escalationRow   `json:"escalations"`
 	IOReviews           []ioReviewRow     `json:"io_reviews"`
 	ChannelTouches      []channelTouchRow `json:"channel_touches"`
@@ -233,6 +344,13 @@ type ticketDetail struct {
 	LatestDraft         *draftRow         `json:"latest_draft,omitempty"`
 	LatestAnnexure      *annexureRow      `json:"latest_annexure_a,omitempty"`
 	Incident            *incidentRow      `json:"incident,omitempty"`
+	// Maker-checker (Ops Spec §8): set when an unresolved co-sign request
+	// exists. The workspace disables resolve / mark-final while true.
+	FourEyesPending       bool    `json:"four_eyes_pending"`
+	FourEyesPendingAction *string `json:"four_eyes_pending_action,omitempty"`
+	// Resolution playbook: the data-driven next-steps checklist for this
+	// ticket's category, each step auto-completed from ticket state.
+	Playbook *playbookView `json:"playbook,omitempty"`
 }
 
 type ticketLink struct {
@@ -323,22 +441,23 @@ type annexureRow struct {
 
 // draftRow surfaces the latest reply draft + its citations (M9).
 type draftRow struct {
-	ID                string        `json:"id"`
-	Body              string        `json:"body"`
-	Subject           *string       `json:"subject"`
-	Language          string        `json:"language"`
-	Channel           string        `json:"channel"`
-	Confidence        float64       `json:"confidence"`
-	AutoSend          bool          `json:"auto_send"`
-	AutoSendThreshold *float64      `json:"auto_send_threshold"`
-	Sent              bool          `json:"sent"`
-	SentAt            *time.Time    `json:"sent_at"`
-	CreatedAt         time.Time     `json:"created_at"`
-	ModelName         *string       `json:"model_name"`
-	ModelVersion      *string       `json:"model_version"`
-	PromptVersion     *string       `json:"prompt_version"`
-	Provider          *string       `json:"provider"`
-	Citations         []citationRow `json:"citations"`
+	ID                string           `json:"id"`
+	Body              string           `json:"body"`
+	Subject           *string          `json:"subject"`
+	Language          string           `json:"language"`
+	Channel           string           `json:"channel"`
+	Confidence        float64          `json:"confidence"`
+	AutoSend          bool             `json:"auto_send"`
+	AutoSendThreshold *float64         `json:"auto_send_threshold"`
+	Sent              bool             `json:"sent"`
+	SentAt            *time.Time       `json:"sent_at"`
+	CreatedAt         time.Time        `json:"created_at"`
+	ModelName         *string          `json:"model_name"`
+	ModelVersion      *string          `json:"model_version"`
+	PromptVersion     *string          `json:"prompt_version"`
+	Provider          *string          `json:"provider"`
+	Review            *json.RawMessage `json:"review,omitempty"`
+	Citations         []citationRow    `json:"citations"`
 }
 
 type opsActionRow struct {
@@ -373,6 +492,12 @@ func handleRejectResolution(pool *pgxpool.Pool) http.HandlerFunc {
 		user := auth.FromContext(ctx)
 		if user == nil {
 			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "")
+			return
+		}
+		// Opening a level-7 Internal-Ombudsman escalation is a privileged action;
+		// gate it like every sibling ticket mutation (was previously any-staff).
+		if !user.HasAnyRole(pii.RoleAgent, pii.RoleSupervisor, pii.RoleCompliance) {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "")
 			return
 		}
 
@@ -425,6 +550,20 @@ func handleRejectResolution(pool *pgxpool.Pool) http.HandlerFunc {
 				id,
 			); err != nil {
 				log.FromContext(ctx).Error().Err(err).Msg("insert escalation")
+				httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
+				return
+			}
+
+			// A rejected resolution is not resolved. Re-open a resolved/closed
+			// ticket back into the active pool so the IO review has a live
+			// ticket to act on (no-op if it was never resolved).
+			if _, err := tx.Exec(ctx, `
+				UPDATE tickets SET status = 'triaged', resolved_at = NULL,
+				    closed_at = NULL, updated_at = NOW()
+				 WHERE id = $1 AND status IN ('resolved','closed')`,
+				id,
+			); err != nil {
+				log.FromContext(ctx).Error().Err(err).Msg("reopen on rejection")
 				httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
 				return
 			}
@@ -501,17 +640,19 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 
 		var t ticketDetail
 		err := pool.QueryRow(ctx, `
-			SELECT t.id::text, t.ticket_no, t.status,
+			SELECT t.id::text, t.ticket_no, t.status, t.kind,
 			       t.category, cc.display_name, cc.resolution_class,
 			       t.product, t.severity, t.sentiment, t.rbi_reportable,
 			       t.opened_at,
-			       (SELECT i.value FROM identities i
+			       (SELECT pgp_sym_decrypt(i.value_enc, current_setting('app.enc_key')) FROM identities i
 			         WHERE i.customer_id = t.customer_id AND i.type='phone' LIMIT 1),
 			       cust.tier, q.name, q.scope, b.code, t.incident_id::text,
+			       cust.name, cust.cif,
 			       t.sub_category, t.primary_language,
 			       t.parent_ticket_id::text, t.related_ticket_id::text,
 			       t.secondary_intents, t.ambiguous_identity, t.assurance_tier,
-			       tr.classification, tr.confidence, tr.rationale,
+			       tr.classification, tr.classification->'key_issues',
+			       tr.confidence, tr.rationale,
 			       tr.root_cause_hypothesis, tr.detected_language,
 			       tr.model_name, tr.model_version, tr.prompt_version, tr.provider,
 			       au.display_name, au.username,
@@ -527,15 +668,16 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 			 WHERE t.id = $1 AND t.deleted_at IS NULL`,
 			id,
 		).Scan(
-			&t.ID, &t.TicketNo, &t.Status,
+			&t.ID, &t.TicketNo, &t.Status, &t.Kind,
 			&t.Category, &t.CategoryLabel, &t.ResolutionClass,
 			&t.Product, &t.Severity, &t.Sentiment, &t.RBIReportable,
 			&t.OpenedAt, &t.CustomerPhone,
 			&t.CustomerTier, &t.QueueName, &t.QueueScope, &t.BranchCode, &t.IncidentID,
+			&t.CustomerName, &t.CustomerCIF,
 			&t.SubCategory, &t.PrimaryLanguage,
 			&t.ParentTicketID, &t.RelatedTicketID,
 			&t.SecondaryIntents, &t.AmbiguousIdentity, &t.AssuranceTier,
-			&t.Classification, &t.Confidence, &t.Rationale,
+			&t.Classification, &t.KeyIssues, &t.Confidence, &t.Rationale,
 			&t.RootCauseHypothesis, &t.DetectedLanguage,
 			&t.ModelName, &t.ModelVersion, &t.PromptVersion, &t.Provider,
 			&t.AssignedToName, &t.AssignedToUsername,
@@ -598,6 +740,32 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 					continue
 				}
 				t.Children = append(t.Children, c)
+			}
+		}
+
+		// Reverse related lookup: tickets whose related_ticket_id points here,
+		// PLUS this ticket's own forward related_ticket_id — so the association
+		// shows on both ends. related_ticket_id has no reverse FK index but the
+		// row count per ticket is tiny.
+		t.RelatedTickets = make([]ticketLink, 0)
+		relRows, err := pool.Query(ctx, `
+			SELECT id::text, ticket_no, status, category, severity
+			  FROM tickets
+			 WHERE deleted_at IS NULL
+			   AND (related_ticket_id = $1 OR id = $2::uuid)
+			 ORDER BY opened_at ASC`,
+			t.ID, t.RelatedTicketID)
+		if err != nil {
+			log.FromContext(ctx).Error().Err(err).Msg("query related tickets")
+		} else {
+			defer relRows.Close()
+			for relRows.Next() {
+				var c ticketLink
+				if err := relRows.Scan(&c.ID, &c.TicketNo, &c.Status, &c.Category, &c.Severity); err != nil {
+					log.FromContext(ctx).Error().Err(err).Msg("scan related ticket")
+					continue
+				}
+				t.RelatedTickets = append(t.RelatedTickets, c)
 			}
 		}
 
@@ -672,7 +840,7 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 		drErr := pool.QueryRow(ctx, `
 			SELECT id::text, body, subject, language, channel,
 			       confidence, auto_send, auto_send_threshold, sent, sent_at, created_at,
-			       model_name, model_version, prompt_version, provider
+			       model_name, model_version, prompt_version, provider, review
 			  FROM draft_replies
 			 WHERE ticket_id = $1
 			 ORDER BY created_at DESC
@@ -681,7 +849,7 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 		).Scan(
 			&dr.ID, &dr.Body, &dr.Subject, &dr.Language, &dr.Channel,
 			&dr.Confidence, &dr.AutoSend, &dr.AutoSendThreshold, &dr.Sent, &dr.SentAt, &dr.CreatedAt,
-			&dr.ModelName, &dr.ModelVersion, &dr.PromptVersion, &dr.Provider,
+			&dr.ModelName, &dr.ModelVersion, &dr.PromptVersion, &dr.Provider, &dr.Review,
 		)
 		if drErr == nil {
 			dr.Citations = make([]citationRow, 0)
@@ -858,6 +1026,20 @@ func handleGetTicket(pool *pgxpool.Pool) http.HandlerFunc {
 		} else if !errors.Is(axErr, pgx.ErrNoRows) {
 			log.FromContext(ctx).Error().Err(axErr).Msg("query annexure_a_reports")
 		}
+
+		// Pending 4-eyes co-sign (Ops Spec §8) — blocks resolve/mark-final.
+		var pendingAction string
+		if err := pool.QueryRow(ctx, `
+			SELECT action_type FROM four_eyes_requests
+			 WHERE ticket_id = $1 AND status = 'pending'
+			 ORDER BY requested_at DESC LIMIT 1`, t.ID).Scan(&pendingAction); err == nil {
+			t.FourEyesPending = true
+			t.FourEyesPendingAction = &pendingAction
+		}
+
+		// Resolution playbook (next-best actions) — computed from the fully
+		// populated detail so step signals see ops actions, replies, etc.
+		attachTicketPlaybook(ctx, pool, &t)
 
 		httpx.WriteJSON(w, http.StatusOK, t)
 	}

@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"samadhan/backend/internal/enc"
 )
 
 const defaultDialTimeout = 5 * time.Second
@@ -28,6 +30,11 @@ func NewPool(ctx context.Context) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("parse DSN: %w", err)
 	}
 	cfg.ConnConfig.ConnectTimeout = defaultDialTimeout
+
+	// Load the pgcrypto symmetric key into the app.enc_key session GUC on every
+	// connection, so encrypted columns (identities.value, mock_transactions
+	// beneficiary fields) can be read/written via current_setting('app.enc_key').
+	enc.InstallKey(cfg)
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {

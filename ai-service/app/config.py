@@ -75,6 +75,9 @@ class Settings(BaseSettings):
 
     # ---------- Postgres (M7 RAG indexer only — runtime path stays DB-free) ----------
     postgres_dsn: str | None = None
+    # pgcrypto symmetric key (app.enc_key GUC) for reading encrypted columns
+    # (identities.value_enc, mock_transactions beneficiary fields).
+    db_enc_key: str | None = None
 
     # ---------- MinIO (M10 Annexure-A PDF storage) ----------
     minio_endpoint: str = "minio:9000"

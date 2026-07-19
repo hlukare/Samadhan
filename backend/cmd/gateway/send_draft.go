@@ -77,6 +77,12 @@ func handleSendDraft(pool *pgxpool.Pool, dispatcherURL string) http.HandlerFunc 
 			}
 		}
 
+		// Maker-checker: marking the draft final resolves the ticket — block it
+		// while a co-sign is pending (Ops Spec §8).
+		if body.MarkFinal && blockIfFourEyesPending(ctx, pool, w, ticketID) {
+			return
+		}
+
 		draftID := strings.TrimSpace(body.DraftID)
 		if draftID == "" {
 			// Fall back to latest draft for this ticket.
@@ -99,12 +105,20 @@ func handleSendDraft(pool *pgxpool.Pool, dispatcherURL string) http.HandlerFunc 
 			}
 		}
 
-		// Proxy to dispatcher. SentBy carries the JWT subject so the
-		// dispatcher's audit_events row points at a real user.
+		// Proxy to dispatcher. sent_by must be a user UUID (the dispatcher casts
+		// it ::uuid for draft_replies.sent_by_agent and stores it in
+		// outbound_messages.sent_by VARCHAR(40)) — NOT the raw JWT subject, which
+		// can exceed 40 chars and isn't a UUID. Resolve to the user's id like the
+		// four-eyes / incident-resolve handlers; fall back to 'system' (→ NULL
+		// agent) when the caller isn't a seeded user.
+		sentBy := resolveActorUserID(ctx, pool, user)
+		if sentBy == "" {
+			sentBy = "system"
+		}
 		traceID := httpx.TraceIDFromContext(ctx)
 		dispatchReq := map[string]any{
 			"draft_id":   draftID,
-			"sent_by":    user.Subject,
+			"sent_by":    sentBy,
 			"mark_final": body.MarkFinal,
 			"trace_id":   traceID,
 			"tenant_id":  os.Getenv("TENANT_ID"),
@@ -125,6 +139,9 @@ func handleSendDraft(pool *pgxpool.Pool, dispatcherURL string) http.HandlerFunc 
 		hreq.Header.Set("Content-Type", "application/json")
 		if traceID != "" {
 			hreq.Header.Set("X-Request-Id", traceID)
+		}
+		if tok := os.Getenv("INTERNAL_DISPATCH_TOKEN"); tok != "" {
+			hreq.Header.Set("X-Internal-Token", tok)
 		}
 
 		hres, err := httpClient.Do(hreq)

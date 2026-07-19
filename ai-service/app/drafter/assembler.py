@@ -41,6 +41,10 @@ class DraftInputs:
     findings: dict[str, Any]
     rag_hits: list[dict[str, Any]]
     tool_findings: dict[str, Any]  # eg {"check_transaction": {...}}
+    # When the agent picks a resolution template, the LLM writes the §3 body
+    # slot for that intent (personalised to the ticket); the rest of the reply
+    # stays deterministic. None → use the static per-category body.
+    body_override: str | None = None
 
 
 def assemble(inputs: DraftInputs) -> AssembledDraft:
@@ -48,7 +52,7 @@ def assemble(inputs: DraftInputs) -> AssembledDraft:
     slots = TemplateSlots(
         salutation=_salutation(inputs.customer_name),
         acknowledgement=_acknowledgement(inputs.ticket_no, inputs.customer_text),
-        body=template.body,
+        body=inputs.body_override or template.body,
         facts=_facts_section(inputs.tool_findings),
         promise=_promise_section(template, inputs.findings),
         citation=_citation_section(inputs.rag_hits),
@@ -58,10 +62,23 @@ def assemble(inputs: DraftInputs) -> AssembledDraft:
     body = _apply_channel_cap(body, inputs.channel)
     return AssembledDraft(
         body=body,
-        subject=template.subject if inputs.channel == "email" else None,
+        subject=_email_subject(template, inputs.customer_text) if inputs.channel == "email" else None,
         citations=_citations_from_hits(inputs.rag_hits),
         template_category=inputs.category,
     )
+
+
+def _email_subject(template: CategoryTemplate, customer_text: str) -> str | None:
+    """Thread the email reply under the original complaint. The email adapter
+    prefixes the body with "Subject: <orig>\\n\\n..."; echo it as
+    "Re: <orig>" so Gmail groups the reply (In-Reply-To is set by the
+    dispatcher). Fall back to the template subject when there's no prefix."""
+    first, _, _ = customer_text.partition("\n")
+    if first.lower().startswith("subject:"):
+        orig = first[len("subject:"):].strip()
+        if orig:
+            return orig if orig.lower().startswith("re:") else f"Re: {orig}"
+    return template.subject
 
 
 # ---------------------------------------------------------------------------

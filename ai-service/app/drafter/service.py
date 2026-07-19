@@ -25,6 +25,7 @@ import asyncpg
 from app.config import settings
 from app.drafter.assembler import DraftInputs, assemble
 from app.drafter.auto_send import AutoSendDecision, decide as decide_auto_send
+from app.drafter.critic import review_draft
 from app.drafter.templates import CATEGORY_TEMPLATES
 from app.drafter.translate import translate
 from app.log import log
@@ -44,11 +45,13 @@ class DraftContext:
     customer_name: str | None
     preferred_language: str
     assurance_tier: str | None
+    verified_until: Any | None  # datetime; VERIFIED only counts while > now
     category: str
     resolution_class: str | None
     primary_intent: str
     channel: str
     customer_text: str
+    scan_text: str  # all inbound concatenated, for the auto-send hard-block scan
     findings: dict[str, Any]
     tool_findings: dict[str, Any]
     agent_confidence: float | None
@@ -80,7 +83,9 @@ class DrafterService:
         self._rag = rag or get_rag_service()
         self._threshold = settings.auto_send_confidence_threshold
 
-    async def draft_for_ticket(self, *, ticket_id: uuid.UUID) -> DraftOutcome | None:
+    async def draft_for_ticket(
+        self, *, ticket_id: uuid.UUID, instruction: str | None = None
+    ) -> DraftOutcome | None:
         ctx = await self._load_context(ticket_id)
         if ctx is None:
             return None
@@ -89,6 +94,15 @@ class DrafterService:
         # re-using whatever the agent already retrieved so the drafter
         # has freedom to ask a more category-specific query.
         rag_hits = await self._fetch_rag_hits(ctx)
+
+        # When the agent picked a resolution template, let the LLM write the
+        # core message for that intent, grounded in the ticket facts. Falls
+        # back to the static category body if there's no LLM / it errors.
+        body_override = (
+            await _generate_intent_body(ctx, rag_hits, instruction)
+            if instruction
+            else None
+        )
 
         # Assemble in English first; translate after.
         assembled = assemble(
@@ -101,10 +115,20 @@ class DrafterService:
                 findings=ctx.findings,
                 rag_hits=rag_hits,
                 tool_findings=ctx.tool_findings,
+                body_override=body_override,
             )
         )
         target_lang = ctx.preferred_language or "en-IN"
         translated = await translate(assembled.body, target_lang)
+
+        # Supervisor/critic check on the English draft (grounding + safety +
+        # resolution) BEFORE the auto-send gate. Skips cleanly on the stub LLM
+        # so the no-LLM path is unchanged.
+        verdict = await review_draft(
+            draft_body=assembled.body,
+            customer_text=ctx.customer_text,
+            context=_critic_context(ctx, rag_hits),
+        )
 
         # Confidence: borrow from the agent run when present, fall back
         # to a conservative 0.6 (drafter alone can't claim more).
@@ -113,10 +137,13 @@ class DrafterService:
         decision = decide_auto_send(
             confidence=confidence,
             resolution_class=ctx.resolution_class,
-            customer_text=ctx.customer_text,
+            # Scan ALL inbound text (incl. follow-ups), not just the first message.
+            customer_text=ctx.scan_text,
             assurance_tier=ctx.assurance_tier,
+            verified_until=ctx.verified_until,
             threshold=self._threshold,
             informational_only=_is_informational(assembled.template_category),
+            supervisor_blocked=verdict.ran and not verdict.passed,
         )
 
         outcome = await self._persist(
@@ -128,6 +155,7 @@ class DrafterService:
             confidence=confidence,
             decision=decision,
             template_category=assembled.template_category,
+            review=verdict.to_json(),
         )
         log.info(
             "drafter_done",
@@ -138,6 +166,7 @@ class DrafterService:
             auto_send=outcome.auto_send,
             auto_send_reasons=outcome.auto_send_reasons,
             template_category=outcome.template_category,
+            critic_verdict=verdict.verdict,
         )
         return outcome
 
@@ -148,21 +177,33 @@ class DrafterService:
             row = await conn.fetchrow(
                 """
                 SELECT t.id AS ticket_id, t.ticket_no, t.customer_id,
-                       t.category, t.assurance_tier,
+                       t.category,
+                       conv.assurance_tier, conv.verified_until,
                        cc.resolution_class,
                        c.name AS customer_name,
                        c.preferred_language,
                        (tr.classification->>'primary_intent')::text AS primary_intent,
+                       -- Reply on the customer's MOST-RECENT channel (Ops Spec §9 /
+                       -- Case 4), not whichever they happened to use first. Matters
+                       -- once dedup unifies a customer's complaints across channels.
                        (SELECT channel  FROM channel_touches ct
                           WHERE ct.ticket_id = t.id AND ct.direction = 'in'
-                          ORDER BY ct.received_at ASC LIMIT 1) AS first_channel,
+                          ORDER BY ct.received_at DESC LIMIT 1) AS reply_channel,
+                       -- The original grievance text the reply addresses.
                        (SELECT raw_content FROM channel_touches ct
                           WHERE ct.ticket_id = t.id AND ct.direction = 'in'
                           ORDER BY ct.received_at ASC LIMIT 1) AS customer_text,
+                       -- ALL inbound text — the auto-send hard-block / deficiency scan
+                       -- must see follow-ups (e.g. a later "I'll go to the Ombudsman"),
+                       -- not only the first message.
+                       (SELECT string_agg(raw_content, E'\n' ORDER BY received_at)
+                          FROM channel_touches ct
+                          WHERE ct.ticket_id = t.id AND ct.direction = 'in') AS scan_text,
                        a.findings, a.trace, a.confidence
                   FROM tickets t
                   LEFT JOIN complaint_categories cc ON cc.id = t.category_id
                   LEFT JOIN customers c             ON c.id  = t.customer_id
+                  LEFT JOIN conversations conv      ON conv.id = t.conversation_id
                   LEFT JOIN triage tr               ON tr.ticket_id = t.id
                   LEFT JOIN LATERAL (
                        SELECT findings, trace, confidence
@@ -186,11 +227,13 @@ class DrafterService:
             customer_name=row["customer_name"],
             preferred_language=row["preferred_language"] or "en-IN",
             assurance_tier=row["assurance_tier"],
+            verified_until=row["verified_until"],
             category=row["category"] or "other",
             resolution_class=row["resolution_class"],
             primary_intent=row["primary_intent"] or "unknown",
-            channel=row["first_channel"] or "whatsapp",
+            channel=row["reply_channel"] or "whatsapp",
             customer_text=row["customer_text"],
+            scan_text=row["scan_text"] or row["customer_text"],
             findings=findings if isinstance(findings, dict) else {},
             tool_findings=tool_findings,
             agent_confidence=float(row["confidence"]) if row["confidence"] is not None else None,
@@ -230,6 +273,7 @@ class DrafterService:
         confidence: float,
         decision: AutoSendDecision,
         template_category: str,
+        review: dict[str, Any],
     ) -> DraftOutcome:
         async with self._pool.acquire() as conn, conn.transaction():
             draft_row = await conn.fetchrow(
@@ -237,9 +281,9 @@ class DrafterService:
                 INSERT INTO draft_replies (
                     ticket_id, body, subject, language, channel, confidence,
                     auto_send, auto_send_threshold,
-                    model_name, model_version, prompt_version, provider
+                    model_name, model_version, prompt_version, provider, review
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13::jsonb)
                 RETURNING id, created_at
                 """,
                 ctx.ticket_id,
@@ -254,6 +298,7 @@ class DrafterService:
                 "drafter-v1",
                 "drafter-template-v1",
                 settings.llm_provider,
+                json.dumps(review),
             )
             draft_id: uuid.UUID = draft_row["id"]
             for cit in citations:
@@ -308,6 +353,18 @@ def _active_model_name() -> str:
     if settings.llm_provider == "gemini":
         return settings.gemini_model
     return settings.groq_model
+
+
+def _critic_context(ctx: DraftContext, rag_hits: list[dict[str, Any]]) -> str:
+    """The grounding the critic checks the draft against: the agent's tool
+    findings + the RAG policy passages the drafter had available."""
+    parts: list[str] = []
+    if ctx.tool_findings:
+        parts.append("Tool findings: " + json.dumps(ctx.tool_findings, default=str))
+    for h in rag_hits:
+        ref = h.get("source_reference") or h.get("source_title") or "policy"
+        parts.append(f"Policy [{ref}]: {h.get('passage', '')}")
+    return "\n".join(parts) or "(no external context available)"
 
 
 _RAG_QUERY_BY_CATEGORY: dict[str, str] = {
@@ -373,6 +430,79 @@ def _extract_tool_findings(trace: list[Any]) -> dict[str, Any]:
             continue
         out[tool] = step.get("output")
     return out
+
+
+# ---------------------------------------------------------------------------
+# Template-intent body generation
+# ---------------------------------------------------------------------------
+
+
+_INTENT_SYSTEM = (
+    "You are a grievance-redressal officer at Union Bank of India drafting the "
+    "core message of a reply to a customer's complaint. Write ONLY the body "
+    "paragraph(s) — 2 to 4 sentences, plain text. Do NOT add a salutation, "
+    "sign-off, citations, or reference numbers (added separately).\n\n"
+    "GROUNDING RULES — these are mandatory in a regulated bank:\n"
+    "1. State a fact (an amount, date, RRN, account/card number, name, or a "
+    "confirmed outcome) ONLY if it appears verbatim in 'Known facts'. Never "
+    "invent or infer one, and never repeat a number from the customer's own "
+    "message as if the bank has verified it.\n"
+    "2. Describe remedial actions (reversal, chargeback, card block, "
+    "compensation, refund) as what the bank WILL do or is investigating — "
+    "conditional/future tense ('we are investigating', 'if the transaction is "
+    "confirmed as failed, the amount will be reversed'). NEVER state that any "
+    "such action has already been done, verified, or confirmed unless that "
+    "exact status is in 'Known facts'.\n"
+    "3. The 'Resolution intent' is guidance on topic and tone ONLY. Do NOT "
+    "copy factual claims, confirmations, or completed actions from it.\n"
+    "4. Make no promise of a specific timeline, amount, or outcome that is not "
+    "supported by 'Known facts'. When unsure, stay general and reassuring.\n"
+    "Be professional, empathetic, and RBI-compliant."
+)
+
+
+async def _generate_intent_body(
+    ctx: DraftContext, rag_hits: list[dict[str, Any]], instruction: str
+) -> str | None:
+    """Write the §3 body slot for the agent-chosen resolution intent,
+    grounded in the ticket facts. Returns None on no-provider / error so the
+    caller falls back to the static category body (mirrors translate.py)."""
+    from app.llm import get_provider  # local import: keeps the no-LLM path clean
+
+    try:
+        provider = get_provider()
+    except (RuntimeError, NotImplementedError):
+        log.warning("drafter_intent_no_provider", ticket_id=str(ctx.ticket_id))
+        return None
+
+    facts = [f"Complaint category: {ctx.category}"]
+    txn = ctx.tool_findings.get("check_transaction")
+    if isinstance(txn, dict) and txn.get("status") != "not_found":
+        facts.append(f"Transaction on record: {json.dumps(txn, default=str)}")
+    if rag_hits:
+        top = rag_hits[0]
+        ref = top.get("source_reference") or top.get("source_title")
+        if ref:
+            facts.append(f"Relevant RBI/SOP reference: {ref}")
+
+    user_prompt = (
+        f"Resolution intent the agent selected: {instruction}\n\n"
+        f"Customer's complaint: {ctx.customer_text}\n\n"
+        f"Known facts:\n- " + "\n- ".join(facts)
+    )
+    try:
+        response = await provider.complete(
+            system=_INTENT_SYSTEM,
+            messages=[{"role": "user", "content": user_prompt}],
+            temperature=0.2,
+            max_tokens=512,
+            prompt_version="drafter-intent-v2",
+        )
+    except Exception:  # noqa: BLE001
+        log.exception("drafter_intent_failed", ticket_id=str(ctx.ticket_id))
+        return None
+    body = response.content.strip()
+    return body or None
 
 
 # ---------------------------------------------------------------------------

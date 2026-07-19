@@ -48,6 +48,19 @@ staticPasswords:
     username: "admin"
     userID: "00000000-0000-0000-0000-000000000004"
 
+  # Sample branch agents (seed/staffing.sql) so you can sign in as a real
+  # front-line agent and see your auto-assigned tickets. Password: samadhan.
+  # userID must match users.external_id for these rows.
+  - email: "asha@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "asha"
+    userID: "aaaa1111-0000-0000-0000-000000000001"
+
+  - email: "divya@samadhan.local"
+    hash: "$2y$10$mPUqVnPF8KwTy9GlW9MZiO6Sgz6Q.9m05SzZ16H276NF3seLYtfyq"
+    username: "divya"
+    userID: "aaaa3333-0000-0000-0000-000000000001"
+
 oauth2:
   skipApprovalScreen: true
   # Dev-only: enable the password grant flow against staticPasswords so
@@ -57,3 +70,22 @@ oauth2:
 
 # Connectors (LDAP, GitHub, etc.) intentionally omitted for dev.
 # Production wires these to UBI AD / Entra ID.
+#
+# ── MFA via upstream OIDC IdP (Auth0) ──────────────────────────────────────
+# Dex has no native MFA; the second factor lives at the upstream IdP it
+# federates to. To demo live MFA: set AUTH0_ISSUER / AUTH0_CLIENT_ID /
+# AUTH0_CLIENT_SECRET in .env, enable MFA in the Auth0 tenant, register
+# http://dex:5556/dex/callback as the app's Allowed Callback URL, then
+# uncomment the block below and `make up`. Dex does eager OIDC discovery at
+# boot, so leave this commented while the env vars are unset or the stack
+# won't start. $VAR expands at load; bcrypt hashes above are untouched.
+connectors:
+  - type: oidc
+    id: auth0
+    name: "Sign in with MFA"
+    config:
+      issuer: $AUTH0_ISSUER          # https://<tenant>.<region>.auth0.com/ (trailing slash required)
+      clientID: $AUTH0_CLIENT_ID
+      clientSecret: $AUTH0_CLIENT_SECRET
+      redirectURI: http://dex:5556/dex/callback   # MUST equal <issuer>/callback; also add this exact URL to Auth0 Allowed Callback URLs
+      scopes: [openid, profile, email]

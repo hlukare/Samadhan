@@ -96,10 +96,12 @@ jq_str() { python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$1"; }
 # subset from the interleaved order below. Keep these self-contained — a
 # single function call posts exactly one complaint.
 
-a1() { post_whatsapp "wamid.DEMO-A1" "$(phone_for 50)"  "Aarav Sharma"  "$(jq_str "What is the current balance in my savings account?")"; }
-a2() { post_whatsapp "wamid.DEMO-A2" "$(phone_for 151)" "Vivaan Verma"  "$(jq_str "क्या आप मुझे पिछले 5 लेन-देन का मिनी स्टेटमेंट भेज सकते हैं?")"; }
-a3() { post_email    "<msg-demo-a3@samadhan.local>" "$(email_for 12)" "$(jq_str "EMI date enquiry")" \
-                "$(jq_str "Hi, please confirm the EMI debit date for my home-loan account. Thanks.")"; }
+# a1 — a pure QUERY (no alleged deficiency): post-Slice-2 this is classified
+# kind=request, auto-closed with a deflect, and EXCLUDED from grievance
+# queues/counts/RBI. Hindi, so it also shows multilingual handling. (Balance /
+# statement queries are NOT auto-injected — they need an account + OTP, demoed
+# live via the editable demo-official users; see DEMO-RUNBOOK.md.)
+a1() { post_whatsapp "wamid.DEMO-A1" "$(phone_for 50)"  "Aarav Sharma"  "$(jq_str "नमस्ते, कृपया बताएं कि मेरी शाखा का कार्य समय क्या है?")"; }
 
 b1() { post_whatsapp "wamid.DEMO-B1" "$(phone_for 1)"  "Aarav Sharma"  "$(jq_str "My UPI reference UPI-2026-100005 failed and INR 2000 was debited from my account. Please refund.")"; }
 b2() { post_whatsapp "wamid.DEMO-B2" "$(phone_for 6)"  "Sai Nair"      "$(jq_str "UPI-2026-100006 failed at beneficiary but my money is deducted. Need urgent refund.")"; }
@@ -130,7 +132,7 @@ c5() { post_email    "<msg-demo-c5@samadhan.local>" "$(email_for 500)" "$(jq_str
 # Interleaved so any prefix N>=3 covers all three classes. The full
 # 20-item run still hits the surge cluster (3 UPI Mumbai tickets in
 # positions 2-5 once you go past N=5).
-ORDER=(a1 b1 c1 b2 b3 a2 c2 b4 b5 a3 c3 b6 b7 c4 b8 c5 b9 b10 b11 b12)
+ORDER=(a1 b1 c1 b2 b3 c2 b4 b5 c3 b6 b7 c4 b8 c5 b9 b10 b11 b12)
 TOTAL=${#ORDER[@]}
 
 # Clamp N to [1, TOTAL]; warn on out-of-range overrides.
@@ -143,7 +145,7 @@ if [[ "${DEMO_TICKETS}" -gt "${TOTAL}" ]]; then
     DEMO_TICKETS=${TOTAL}
 fi
 
-echo "==> Posting ${DEMO_TICKETS} demo complaints (override with DEMO_TICKETS=N, max ${TOTAL})"
+echo "==> Posting ${DEMO_TICKETS} demo messages — 1 query (auto-closed) + complaints (override DEMO_TICKETS=N, max ${TOTAL})"
 for ((i=0; i<DEMO_TICKETS; i++)); do
     "${ORDER[$i]}"
 done

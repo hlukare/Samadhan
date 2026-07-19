@@ -3,14 +3,17 @@ import { notFound } from "next/navigation";
 import { ShieldAlert, Users } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
+import { PlaybookCard } from "@/components/PlaybookCard";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Separator } from "@/components/ui/separator";
 import {
   fetchIncident,
+  fetchMe,
   type IncidentDetail,
   type IncidentTicketRow,
 } from "@/lib/api";
 
+import { IncidentStatusControl } from "./IncidentStatusControl";
 import { ResolveIncidentButton } from "./ResolveIncidentButton";
 
 export const dynamic = "force-dynamic";
@@ -38,6 +41,16 @@ export default async function IncidentDetailPage({ params }: PageProps) {
   }
   if (!error && !incident) notFound();
 
+  // Only supervisor/compliance can bulk-resolve (the gateway enforces this);
+  // gate the button so other roles don't see an action that 403s on submit.
+  let canResolve = false;
+  try {
+    const me = await fetchMe();
+    canResolve = me.roles.some((r) => ["supervisor", "compliance"].includes(r));
+  } catch {
+    canResolve = false;
+  }
+
   if (error) {
     return (
       <Card>
@@ -52,6 +65,9 @@ export default async function IncidentDetailPage({ params }: PageProps) {
   }
 
   const inc = incident!;
+  const openTickets = inc.affected_tickets.filter((t) =>
+    OPEN_TICKET_STATUSES.has(t.status),
+  );
   return (
     <div className="grid grid-cols-12 gap-4">
       <div className="col-span-12 space-y-4 lg:col-span-9">
@@ -91,14 +107,16 @@ export default async function IncidentDetailPage({ params }: PageProps) {
           </Card>
         ) : null}
 
-        {inc.status !== "resolved" && inc.status !== "false_positive" ? (
+        {inc.playbook ? <PlaybookCard playbook={inc.playbook} /> : null}
+
+        {canResolve &&
+        inc.status !== "resolved" &&
+        inc.status !== "false_positive" ? (
           <ResolveIncidentButton
             incidentId={inc.id}
-            openTicketCount={
-              inc.affected_tickets.filter((t) =>
-                OPEN_TICKET_STATUSES.has(t.status),
-              ).length
-            }
+            openTicketCount={openTickets.length}
+            cosignStatus={inc.group_cosign_status}
+            repTicketId={openTickets[0]?.id ?? null}
           />
         ) : null}
 
@@ -127,6 +145,9 @@ export default async function IncidentDetailPage({ params }: PageProps) {
 
       <aside className="col-span-12 lg:col-span-3">
         <div className="sticky top-4 space-y-3">
+          {canResolve ? (
+            <IncidentStatusControl incidentId={inc.id} status={inc.status} />
+          ) : null}
           <Card>
             <CardHeader className="pb-2">
               <CardTitle className="text-sm">Impact</CardTitle>

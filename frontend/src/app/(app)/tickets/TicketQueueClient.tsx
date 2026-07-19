@@ -2,13 +2,14 @@
 
 // M14 — interactive ticket queue.
 //
-// Server fetches once (cache: "no-store") and hands the rows to this
-// component. All sort + filter + density + saved-view state is local; saved
-// views persist in localStorage under SAVED_VIEWS_KEY so the user can keep
-// "P0 only", "My branch", etc. between sessions.
+// Server-side filter + sort + pagination: the URL is the source of truth.
+// Every filter/sort/page control navigates (router.push), the server re-queries
+// the gateway, and this component renders the returned page. Density, saved
+// views, and row selection stay client-side (localStorage / ephemeral).
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState, useTransition } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowDownUp,
   ChevronDown,
@@ -18,11 +19,30 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import type { ResolutionClass, TicketRow } from "@/lib/api";
+import type { ResolutionClass, TicketQuery, TicketRow } from "@/lib/api";
 import { cn } from "@/lib/utils";
+
+import { bulkStatusAction } from "./actions";
+
+// Statuses an agent can bulk-apply (mirrors the per-ticket manual set).
+const BULK_STATUSES = [
+  "triaged", "assigned", "in_review", "awaiting_customer",
+  "awaiting_third_party", "escalated", "resolved", "closed",
+];
+
+// Filter dropdown options. Static enums (schema.sql) rather than values
+// derived from the current page — a single page can't enumerate the whole set.
+const STATUS_OPTIONS = [
+  "open", "triaged", "assigned", "in_review", "awaiting_customer",
+  "awaiting_third_party", "escalated", "resolved", "closed",
+  "withdrawn", "rejected",
+];
+const SEVERITY_OPTIONS = ["P0", "P1", "P2", "P3", "P4"];
+const QUEUE_SCOPE_OPTIONS = ["central", "branch", "regional", "zonal", "ho"];
 
 const SAVED_VIEWS_KEY = "samadhan:tickets:savedViews:v1";
 const DENSITY_KEY = "samadhan:tickets:density:v1";
@@ -55,27 +75,85 @@ type SavedView = {
   sort: { key: SortKey; dir: SortDir };
 };
 
-const DEFAULT_FILTER: FilterState = {
-  search: "",
-  status: "",
-  klass: "",
-  severity: "",
-  queueScope: "",
-  rbiOnly: false,
-  incidentOnly: false,
-};
+// FilterState ⇄ URL query keys. The gateway reads these param names.
+function filterToParams(f: FilterState): Record<string, string | undefined> {
+  return {
+    search: f.search || undefined,
+    status: f.status || undefined,
+    class: f.klass || undefined,
+    severity: f.severity || undefined,
+    queue_scope: f.queueScope || undefined,
+    rbi: f.rbiOnly ? "true" : undefined,
+    incident: f.incidentOnly ? "true" : undefined,
+  };
+}
 
-const SEVERITY_ORDER: Record<string, number> = { P0: 0, P1: 1, P2: 2, P3: 3, P4: 4 };
+export function TicketQueueClient({
+  tickets,
+  total,
+  page,
+  pageSize,
+  query,
+}: {
+  tickets: TicketRow[];
+  total: number;
+  page: number;
+  pageSize: number;
+  query: TicketQuery;
+}) {
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
 
-export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
-  const [filter, setFilter] = useState<FilterState>(DEFAULT_FILTER);
-  const [sortKey, setSortKey] = useState<SortKey>("opened_at");
-  const [sortDir, setSortDir] = useState<SortDir>("desc");
+  // Live filter/sort state reflects the URL (re-derived every render).
+  const filter: FilterState = {
+    search: query.search ?? "",
+    status: query.status ?? "",
+    klass: query.class ?? "",
+    severity: query.severity ?? "",
+    queueScope: query.queue_scope ?? "",
+    rbiOnly: Boolean(query.rbi),
+    incidentOnly: Boolean(query.incident),
+  };
+  const sortKey = (query.sort as SortKey) ?? "opened_at";
+  const sortDir: SortDir = query.dir === "asc" ? "asc" : "desc";
+
   const [density, setDensity] = useState<Density>("comfortable");
   const [savedViews, setSavedViews] = useState<SavedView[]>([]);
   const [hydrated, setHydrated] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkStatus, setBulkStatus] = useState("");
+  const [bulkPending, startBulk] = useTransition();
 
-  // Hydrate from localStorage.
+  // Apply a query-param patch and navigate. Undefined/empty values clear the
+  // key. Most filter/sort changes also reset to page 1 (pass page: undefined).
+  const navigate = useCallback(
+    (patch: Record<string, string | undefined>) => {
+      const next = new URLSearchParams(searchParams.toString());
+      for (const [k, v] of Object.entries(patch)) {
+        if (v == null || v === "") next.delete(k);
+        else next.set(k, v);
+      }
+      const qs = next.toString();
+      router.push(qs ? `${pathname}?${qs}` : pathname);
+    },
+    [router, pathname, searchParams],
+  );
+
+  // Debounced search: type freely, push to the URL after a pause.
+  const [searchText, setSearchText] = useState(filter.search);
+  useEffect(() => setSearchText(query.search ?? ""), [query.search]);
+  useEffect(() => {
+    const current = query.search ?? "";
+    if (searchText === current) return;
+    const id = setTimeout(
+      () => navigate({ search: searchText || undefined, page: undefined }),
+      350,
+    );
+    return () => clearTimeout(id);
+  }, [searchText, query.search, navigate]);
+
+  // Hydrate density + saved views from localStorage.
   useEffect(() => {
     try {
       const raw = localStorage.getItem(SAVED_VIEWS_KEY);
@@ -98,55 +176,28 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
     localStorage.setItem(DENSITY_KEY, density);
   }, [density, hydrated]);
 
-  // Distinct dropdown options derived from the current page of tickets.
-  const options = useMemo(() => {
-    const statuses = new Set<string>();
-    const severities = new Set<string>();
-    const queueScopes = new Set<string>();
-    for (const t of tickets) {
-      if (t.status) statuses.add(t.status);
-      if (t.severity) severities.add(t.severity);
-      if (t.queue_scope) queueScopes.add(t.queue_scope);
-    }
-    return {
-      statuses: Array.from(statuses).sort(),
-      severities: Array.from(severities).sort(),
-      queueScopes: Array.from(queueScopes).sort(),
-    };
-  }, [tickets]);
-
-  const filtered = useMemo(() => {
-    const q = filter.search.trim().toLowerCase();
-    return tickets
-      .filter((t) => {
-        if (filter.status && t.status !== filter.status) return false;
-        if (filter.klass && t.resolution_class !== (filter.klass as ResolutionClass)) return false;
-        if (filter.severity && t.severity !== filter.severity) return false;
-        if (filter.queueScope && t.queue_scope !== filter.queueScope) return false;
-        if (filter.rbiOnly && !t.rbi_reportable) return false;
-        if (filter.incidentOnly && !t.incident_id) return false;
-        if (q) {
-          const hay = `${t.ticket_no} ${t.customer_phone ?? ""} ${t.category_label ?? t.category ?? ""}`.toLowerCase();
-          if (!hay.includes(q)) return false;
-        }
-        return true;
-      })
-      .sort((a, b) => compareTickets(a, b, sortKey, sortDir));
-  }, [tickets, filter, sortKey, sortDir]);
+  const patchFilter = (patch: Partial<FilterState>) =>
+    navigate({ ...filterToParams({ ...filter, ...patch }), page: undefined });
 
   function toggleSort(key: SortKey) {
-    if (key === sortKey) {
-      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
-    } else {
-      setSortKey(key);
-      setSortDir(key === "opened_at" ? "desc" : "asc");
-    }
+    const dir =
+      key === sortKey
+        ? sortDir === "asc"
+          ? "desc"
+          : "asc"
+        : key === "opened_at"
+          ? "desc"
+          : "asc";
+    navigate({ sort: key, dir, page: undefined });
   }
 
   function applyView(v: SavedView) {
-    setFilter(v.filter);
-    setSortKey(v.sort.key);
-    setSortDir(v.sort.dir);
+    navigate({
+      ...filterToParams(v.filter),
+      sort: v.sort.key,
+      dir: v.sort.dir,
+      page: undefined,
+    });
   }
 
   function saveCurrentView() {
@@ -157,10 +208,7 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
       filter,
       sort: { key: sortKey, dir: sortDir },
     };
-    setSavedViews((prev) => {
-      const without = prev.filter((v) => v.name !== next.name);
-      return [...without, next];
-    });
+    setSavedViews((prev) => [...prev.filter((v) => v.name !== next.name), next]);
   }
 
   function deleteView(name: string) {
@@ -168,9 +216,41 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
   }
 
   function resetAll() {
-    setFilter(DEFAULT_FILTER);
-    setSortKey("opened_at");
-    setSortDir("desc");
+    router.push(pathname);
+  }
+
+  function toggleSelect(id: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  // Select-all scopes to the current page (the rows actually on screen).
+  function toggleAll() {
+    setSelected((prev) => {
+      const allSel = tickets.length > 0 && tickets.every((t) => prev.has(t.id));
+      const next = new Set(prev);
+      tickets.forEach((t) => (allSel ? next.delete(t.id) : next.add(t.id)));
+      return next;
+    });
+  }
+
+  function applyBulk() {
+    if (!bulkStatus || selected.size === 0) return;
+    startBulk(async () => {
+      const res = await bulkStatusAction(Array.from(selected), bulkStatus);
+      if (res.ok) {
+        toast.success(res.message);
+        setSelected(new Set());
+        setBulkStatus("");
+        router.refresh();
+      } else {
+        toast.error(res.message);
+      }
+    });
   }
 
   const filtersActive =
@@ -180,22 +260,41 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
     filter.severity !== "" ||
     filter.queueScope !== "" ||
     filter.rbiOnly ||
-    filter.incidentOnly;
+    filter.incidentOnly ||
+    (query.customer_id ?? "") !== "";
+
+  const pageCount = Math.max(1, Math.ceil(total / pageSize));
 
   return (
     <div className="space-y-4">
       <FilterBar
         filter={filter}
-        onChange={setFilter}
-        options={options}
+        searchValue={searchText}
+        onSearch={setSearchText}
+        onPatch={patchFilter}
         density={density}
         onDensityChange={setDensity}
         onSaveView={saveCurrentView}
         onReset={resetAll}
         filtersActive={filtersActive}
-        resultCount={filtered.length}
-        totalCount={tickets.length}
+        total={total}
       />
+
+      {query.customer_id ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted/60 px-3 py-2 text-xs">
+          <span className="font-medium text-foreground">
+            Customer:{" "}
+            {tickets[0]?.customer_phone ?? `${query.customer_id.slice(0, 8)}…`}
+          </span>
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => navigate({ customer_id: undefined, page: undefined })}
+          >
+            Clear
+          </Button>
+        </div>
+      ) : null}
 
       {savedViews.length > 0 ? (
         <SavedViewsBar
@@ -206,19 +305,56 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
         />
       ) : null}
 
+      {selected.size > 0 ? (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-surface-muted/60 px-3 py-2 text-xs">
+          <span className="font-medium text-foreground">{selected.size} selected</span>
+          <select
+            value={bulkStatus}
+            onChange={(e) => setBulkStatus(e.target.value)}
+            className="rounded-md border border-input bg-background px-2 py-1"
+          >
+            <option value="">Set status…</option>
+            {BULK_STATUSES.map((s) => (
+              <option key={s} value={s}>{s.replace(/_/g, " ")}</option>
+            ))}
+          </select>
+          <Button size="sm" onClick={applyBulk} disabled={!bulkStatus || bulkPending}>
+            Apply
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setSelected(new Set())}>
+            Clear
+          </Button>
+        </div>
+      ) : null}
+
       <section className="overflow-hidden rounded-lg border border-border bg-card shadow-xs">
-        {filtered.length === 0 ? (
+        {tickets.length === 0 ? (
           <EmptyState filtersActive={filtersActive} />
         ) : (
           <TicketTable
-            tickets={filtered}
+            tickets={tickets}
             density={density}
             sortKey={sortKey}
             sortDir={sortDir}
             onSort={toggleSort}
+            selected={selected}
+            onToggle={toggleSelect}
+            onToggleAll={toggleAll}
+            allSelected={tickets.length > 0 && tickets.every((t) => selected.has(t.id))}
+            onFilterCustomer={(id) => navigate({ customer_id: id, page: undefined })}
           />
         )}
       </section>
+
+      {total > pageSize ? (
+        <Pagination
+          page={page}
+          pageCount={pageCount}
+          total={total}
+          pageSize={pageSize}
+          onPage={(p) => navigate({ page: p > 1 ? String(p) : undefined })}
+        />
+      ) : null}
     </div>
   );
 }
@@ -227,46 +363,46 @@ export function TicketQueueClient({ tickets }: { tickets: TicketRow[] }) {
 
 function FilterBar({
   filter,
-  onChange,
-  options,
+  searchValue,
+  onSearch,
+  onPatch,
   density,
   onDensityChange,
   onSaveView,
   onReset,
   filtersActive,
-  resultCount,
-  totalCount,
+  total,
 }: {
   filter: FilterState;
-  onChange: (f: FilterState) => void;
-  options: { statuses: string[]; severities: string[]; queueScopes: string[] };
+  searchValue: string;
+  onSearch: (v: string) => void;
+  onPatch: (patch: Partial<FilterState>) => void;
   density: Density;
   onDensityChange: (d: Density) => void;
   onSaveView: () => void;
   onReset: () => void;
   filtersActive: boolean;
-  resultCount: number;
-  totalCount: number;
+  total: number;
 }) {
-  const update = (patch: Partial<FilterState>) => onChange({ ...filter, ...patch });
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3 shadow-xs">
       <input
         type="search"
-        value={filter.search}
-        onChange={(e) => update({ search: e.target.value })}
-        placeholder="Search ticket no / phone / category…"
+        value={searchValue}
+        onChange={(e) => onSearch(e.target.value)}
+        placeholder="Search ticket no / name / category…"
         className="h-8 min-w-[14rem] flex-1 rounded-md border border-input bg-background px-3 text-xs text-foreground placeholder:text-muted-foreground/70 focus:outline-none focus:ring-2 focus:ring-ring"
       />
       <Select
         value={filter.status}
-        onChange={(v) => update({ status: v })}
+        onChange={(v) => onPatch({ status: v })}
         placeholder="Status"
-        options={options.statuses}
+        options={STATUS_OPTIONS}
+        labelFor={(v) => v.replace(/_/g, " ")}
       />
       <Select
         value={filter.klass}
-        onChange={(v) => update({ klass: v })}
+        onChange={(v) => onPatch({ klass: v })}
         placeholder="Class"
         options={["A", "B", "C"]}
         labelFor={(v) =>
@@ -275,32 +411,32 @@ function FilterBar({
       />
       <Select
         value={filter.severity}
-        onChange={(v) => update({ severity: v })}
+        onChange={(v) => onPatch({ severity: v })}
         placeholder="Severity"
-        options={options.severities}
+        options={SEVERITY_OPTIONS}
       />
       <Select
         value={filter.queueScope}
-        onChange={(v) => update({ queueScope: v })}
+        onChange={(v) => onPatch({ queueScope: v })}
         placeholder="Queue scope"
-        options={options.queueScopes}
+        options={QUEUE_SCOPE_OPTIONS}
       />
       <ToggleChip
         active={filter.rbiOnly}
-        onClick={() => update({ rbiOnly: !filter.rbiOnly })}
+        onClick={() => onPatch({ rbiOnly: !filter.rbiOnly })}
       >
         RBI reportable
       </ToggleChip>
       <ToggleChip
         active={filter.incidentOnly}
-        onClick={() => update({ incidentOnly: !filter.incidentOnly })}
+        onClick={() => onPatch({ incidentOnly: !filter.incidentOnly })}
       >
         In surge
       </ToggleChip>
 
       <span className="ml-auto inline-flex items-center text-xs text-muted-foreground">
         <span className="tabular-nums">
-          {resultCount} of {totalCount}
+          {total} {total === 1 ? "ticket" : "tickets"}
         </span>
       </span>
 
@@ -473,6 +609,53 @@ function SavedViewsBar({
   );
 }
 
+// ----- Pagination ---------------------------------------------------------
+
+function Pagination({
+  page,
+  pageCount,
+  total,
+  pageSize,
+  onPage,
+}: {
+  page: number;
+  pageCount: number;
+  total: number;
+  pageSize: number;
+  onPage: (p: number) => void;
+}) {
+  const from = (page - 1) * pageSize + 1;
+  const to = Math.min(page * pageSize, total);
+  return (
+    <div className="flex items-center justify-between px-1 text-xs text-muted-foreground">
+      <span className="tabular-nums">
+        {from}–{to} of {total}
+      </span>
+      <div className="flex items-center gap-2">
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => onPage(page - 1)}
+          disabled={page <= 1}
+        >
+          Prev
+        </Button>
+        <span className="tabular-nums">
+          Page {page} of {pageCount}
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => onPage(page + 1)}
+          disabled={page >= pageCount}
+        >
+          Next
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 // ----- Table --------------------------------------------------------------
 
 function TicketTable({
@@ -481,18 +664,36 @@ function TicketTable({
   sortKey,
   sortDir,
   onSort,
+  selected,
+  onToggle,
+  onToggleAll,
+  allSelected,
+  onFilterCustomer,
 }: {
   tickets: TicketRow[];
   density: Density;
   sortKey: SortKey;
   sortDir: SortDir;
   onSort: (k: SortKey) => void;
+  selected: Set<string>;
+  onToggle: (id: string) => void;
+  onToggleAll: () => void;
+  allSelected: boolean;
+  onFilterCustomer: (customerID: string) => void;
 }) {
   const cellPad = density === "compact" ? "px-4 py-1.5" : "px-5 py-2.5";
   return (
     <table className="min-w-full divide-y divide-border">
       <thead className="bg-surface-muted text-left text-2xs font-medium uppercase tracking-wider text-muted-foreground">
         <tr>
+          <th className={cn(cellPad, "w-8")}>
+            <input
+              type="checkbox"
+              checked={allSelected}
+              onChange={onToggleAll}
+              aria-label="Select all"
+            />
+          </th>
           <SortableTh
             label="Ticket"
             sortKey="ticket_no"
@@ -550,6 +751,14 @@ function TicketTable({
       <tbody className="divide-y divide-border text-sm">
         {tickets.map((t) => (
           <tr key={t.id} className="transition-colors hover:bg-surface-muted">
+            <td className={cn(cellPad, "w-8")}>
+              <input
+                type="checkbox"
+                checked={selected.has(t.id)}
+                onChange={() => onToggle(t.id)}
+                aria-label={`Select ${t.ticket_no}`}
+              />
+            </td>
             <td className={cn(cellPad, "font-mono text-xs")}>
               <Link
                 href={`/tickets/${t.id}`}
@@ -559,13 +768,27 @@ function TicketTable({
               </Link>
             </td>
             <td className={cn(cellPad, "text-muted-foreground")}>
-              {t.customer_phone ?? "—"}
+              {t.customer_id ? (
+                <button
+                  type="button"
+                  onClick={() => onFilterCustomer(t.customer_id!)}
+                  className="hover:text-primary hover:underline"
+                  title="Show only this customer's tickets"
+                >
+                  {t.customer_phone ?? "(customer)"}
+                </button>
+              ) : (
+                (t.customer_phone ?? "—")
+              )}
             </td>
             <td className={cellPad}>
               <TierBadge tier={t.customer_tier} />
             </td>
             <td className={cellPad}>
               {t.category_label ?? t.category ?? "—"}
+              {t.kind === "request" ? (
+                <Badge variant="muted" className="ml-2">query</Badge>
+              ) : null}
             </td>
             <td className={cellPad}>
               <ResolutionBadge cls={t.resolution_class} />
@@ -690,36 +913,4 @@ function EmptyState({ filtersActive }: { filtersActive: boolean }) {
       </p>
     </div>
   );
-}
-
-// ----- Sort helpers -------------------------------------------------------
-
-function compareTickets(a: TicketRow, b: TicketRow, key: SortKey, dir: SortDir): number {
-  const sign = dir === "asc" ? 1 : -1;
-  const av = sortValue(a, key);
-  const bv = sortValue(b, key);
-  if (av === bv) return 0;
-  if (av === null || av === undefined) return 1; // nulls last
-  if (bv === null || bv === undefined) return -1;
-  if (typeof av === "number" && typeof bv === "number") {
-    return (av - bv) * sign;
-  }
-  return String(av).localeCompare(String(bv)) * sign;
-}
-
-function sortValue(t: TicketRow, key: SortKey): string | number | null {
-  switch (key) {
-    case "opened_at":
-      return new Date(t.opened_at).getTime();
-    case "ticket_no":
-      return t.ticket_no;
-    case "severity":
-      return t.severity ? (SEVERITY_ORDER[t.severity] ?? 99) : null;
-    case "status":
-      return t.status;
-    case "category":
-      return t.category_label ?? t.category ?? null;
-    case "resolution_class":
-      return t.resolution_class ?? null;
-  }
 }

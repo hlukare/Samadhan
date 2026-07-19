@@ -47,14 +47,19 @@ func parseUUID(s string) (*uuid.UUID, error) {
 	return &id, nil
 }
 
-// resolveActorUserID maps the authenticated caller to a seeded users.id by
-// role name (the dispatcher needs a real UUID for sent_by_agent). Returns ""
-// when no match — callers decide how to handle that.
+// resolveActorUserID maps the authenticated caller to their own users.id
+// (the dispatcher needs a real UUID for sent_by_agent, and maker-checker needs
+// distinct ids per user). Matches by email or username, mirroring how
+// auth.lookupRoles resolves the same caller. Returns "" when no match —
+// callers decide how to handle that.
 func resolveActorUserID(ctx context.Context, pool *pgxpool.Pool, u *auth.User) string {
 	var id string
 	if err := pool.QueryRow(ctx,
-		`SELECT id::text FROM users WHERE username = $1 AND status = 'active' LIMIT 1`,
-		pii.HighestRole(u.Roles)).Scan(&id); err != nil {
+		`SELECT id::text FROM users
+		  WHERE (($1 <> '' AND lower(email) = lower($1)) OR username = $2)
+		    AND status = 'active' AND deleted_at IS NULL
+		  LIMIT 1`,
+		u.Email, u.Username).Scan(&id); err != nil {
 		return ""
 	}
 	return id
@@ -99,6 +104,12 @@ func handleReply(pool *pgxpool.Pool, dispatcherURL string) http.HandlerFunc {
 		text := strings.TrimSpace(body.Body)
 		if text == "" {
 			httpx.WriteError(w, http.StatusBadRequest, "missing_body", "reply body is required")
+			return
+		}
+
+		// Maker-checker: marking the reply final resolves the ticket — block it
+		// while a co-sign is pending.
+		if body.MarkFinal && blockIfFourEyesPending(ctx, pool, w, ticketID) {
 			return
 		}
 
@@ -168,6 +179,117 @@ func handleReply(pool *pgxpool.Pool, dispatcherURL string) http.HandlerFunc {
 	}
 }
 
+// ----- POST /v1/tickets/bulk-status ----------------------------------------
+
+type bulkStatusRequest struct {
+	TicketIDs []string `json:"ticket_ids"`
+	Status    string   `json:"status"`
+	Reason    string   `json:"reason,omitempty"`
+}
+
+// handleBulkStatus applies one status change to many tickets (queue multi-select).
+// Per-ticket: honours the four-eyes guard for resolve/close and audits each
+// change. Returns which tickets were updated, blocked (pending co-sign), or
+// failed. Auth: agent / supervisor / compliance.
+func handleBulkStatus(pool *pgxpool.Pool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		user := auth.FromContext(ctx)
+		if user == nil {
+			httpx.WriteError(w, http.StatusUnauthorized, "unauthorized", "")
+			return
+		}
+		if !user.HasAnyRole(pii.RoleAgent, pii.RoleSupervisor, pii.RoleCompliance) {
+			httpx.WriteError(w, http.StatusForbidden, "forbidden", "")
+			return
+		}
+		var body bulkStatusRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_body", "")
+			return
+		}
+		next := strings.TrimSpace(body.Status)
+		if !manualStatuses[next] {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_status",
+				"status must be one of: triaged, assigned, in_review, awaiting_customer, awaiting_third_party, escalated, resolved, closed")
+			return
+		}
+		if len(body.TicketIDs) == 0 || len(body.TicketIDs) > 100 {
+			httpx.WriteError(w, http.StatusBadRequest, "invalid_count", "1..100 ticket_ids required")
+			return
+		}
+		actorID := resolveActorUserID(ctx, pool, user)
+		reason := strings.TrimSpace(body.Reason)
+		if reason == "" {
+			reason = "bulk status change by " + user.Username
+		}
+		gated := next == "resolved" || next == "closed"
+
+		updated := make([]string, 0, len(body.TicketIDs))
+		blocked := make([]string, 0)
+		failed := make([]string, 0)
+		for _, id := range body.TicketIDs {
+			// Queue scoping: agents can only bulk-action tickets in their
+			// queues (the path-based wrapper can't see body-supplied ids).
+			if !agentCanAccessTicket(ctx, pool, user, id) {
+				blocked = append(blocked, id)
+				continue
+			}
+			if gated {
+				pending, err := hasPendingFourEyes(ctx, pool, id)
+				if err != nil {
+					failed = append(failed, id)
+					continue
+				}
+				if pending {
+					blocked = append(blocked, id)
+					continue
+				}
+			}
+			var prev string
+			if err := pool.QueryRow(ctx,
+				`SELECT status FROM tickets WHERE id=$1 AND deleted_at IS NULL`, id).Scan(&prev); err != nil {
+				failed = append(failed, id)
+				continue
+			}
+			if prev != next && !validManualTransition(prev, next) {
+				failed = append(failed, id)
+				continue
+			}
+			setClause := "status = $2, updated_at = NOW()"
+			switch next {
+			case "resolved":
+				setClause += ", resolved_at = COALESCE(resolved_at, NOW())"
+			case "closed":
+				setClause += ", closed_at = COALESCE(closed_at, NOW())"
+			default:
+				setClause += ", resolved_at = NULL, closed_at = NULL"
+			}
+			if _, err := pool.Exec(ctx,
+				`UPDATE tickets SET `+setClause+` WHERE id = $1`, id, next); err != nil {
+				failed = append(failed, id)
+				continue
+			}
+			before, _ := json.Marshal(map[string]any{"status": prev})
+			after, _ := json.Marshal(map[string]any{"status": next})
+			tid, _ := parseUUID(id)
+			if _, err := audit.Append(ctx, pool, audit.Event{
+				Scope: "ticket", TicketID: tid, ActorType: pii.HighestRole(user.Roles),
+				ActorID: actorID, Action: "status_changed",
+				BeforeState: before, AfterState: after, Reason: reason,
+			}); err != nil {
+				log.FromContext(ctx).Warn().Err(err).Msg("audit bulk status (non-fatal)")
+			}
+			updated = append(updated, id)
+		}
+		log.FromContext(ctx).Info().Int("updated", len(updated)).Int("blocked", len(blocked)).
+			Int("failed", len(failed)).Str("to", next).Str("by", user.Username).Msg("bulk status change")
+		httpx.WriteJSON(w, http.StatusOK, map[string]any{
+			"updated": updated, "blocked": blocked, "failed": failed,
+		})
+	}
+}
+
 // ----- POST /v1/tickets/{id}/notes -----------------------------------------
 
 type noteRequest struct {
@@ -231,6 +353,33 @@ var manualStatuses = map[string]bool{
 	"escalated": true, "resolved": true, "closed": true,
 }
 
+// activeStatuses are the non-terminal working states. Movement among them is
+// free (reclassify / put on hold / escalate).
+var activeStatuses = map[string]bool{
+	"open": true, "triaged": true, "assigned": true, "in_review": true,
+	"awaiting_customer": true, "awaiting_third_party": true, "escalated": true,
+}
+
+// validManualTransition enforces the ticket state machine for operator-driven
+// status changes. Without it any status could jump to any other (a closed
+// ticket to in_review, a resolved ticket to awaiting_customer), which both
+// makes no sense and was an unguarded re-open/launder path. Rules: from an
+// active state, move to any active state or finalize (resolved/closed); from
+// resolved, finalize or re-open to an active state; from closed, re-open only;
+// merged/withdrawn/rejected are system-terminal — no manual move out.
+func validManualTransition(from, to string) bool {
+	switch {
+	case activeStatuses[from]:
+		return activeStatuses[to] || to == "resolved" || to == "closed"
+	case from == "resolved":
+		return to == "closed" || to == "triaged" || to == "in_review" || to == "escalated"
+	case from == "closed":
+		return to == "triaged" || to == "in_review"
+	default:
+		return false
+	}
+}
+
 func handleChangeStatus(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
@@ -256,6 +405,13 @@ func handleChangeStatus(pool *pgxpool.Pool) http.HandlerFunc {
 			return
 		}
 
+		// Maker-checker: a pending co-sign blocks resolving/closing the ticket.
+		if next == "resolved" || next == "closed" {
+			if blockIfFourEyesPending(ctx, pool, w, ticketID) {
+				return
+			}
+		}
+
 		var prev string
 		if err := pool.QueryRow(ctx, `SELECT status FROM tickets WHERE id=$1 AND deleted_at IS NULL`,
 			ticketID).Scan(&prev); err != nil {
@@ -264,6 +420,12 @@ func handleChangeStatus(pool *pgxpool.Pool) http.HandlerFunc {
 				return
 			}
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
+			return
+		}
+
+		if prev != next && !validManualTransition(prev, next) {
+			httpx.WriteError(w, http.StatusConflict, "invalid_transition",
+				"cannot move a "+prev+" ticket to "+next)
 			return
 		}
 

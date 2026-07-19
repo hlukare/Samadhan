@@ -1,0 +1,2 @@
+DROP INDEX IF EXISTS idx_tickets_kind;
+ALTER TABLE tickets DROP COLUMN IF EXISTS kind;

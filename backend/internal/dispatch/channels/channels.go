@@ -21,10 +21,11 @@ type Outbound struct {
 	TicketID  string
 	DraftID   string
 	Channel   string
-	Recipient string // phone / email / rbi_cms_complaint_id, never empty when Send is called
+	Recipient string // phone / email / rbi_cms_complaint_id / telegram chat_id, never empty when Send is called
 	Subject   string // email only; "" otherwise
 	Body      string
 	Language  string
+	ThreadID  string // email only: channel-native conversation handle for In-Reply-To/References; "" otherwise
 }
 
 // Result is what a successful Send returns. ExternalMessageID is the

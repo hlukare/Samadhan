@@ -20,11 +20,12 @@ import {
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useState, useTransition } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
 import { JSONViewer } from "@/components/json-viewer/JSONViewer";
+import { PlaybookCard } from "@/components/PlaybookCard";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -36,6 +37,7 @@ import type {
   AgentTraceStep,
   AnnexureReport,
   AuditEvent,
+  Attachment,
   ChannelTouch,
   DraftReply,
   Escalation,
@@ -48,15 +50,31 @@ import type {
   TicketLink,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import {
+  actorLabel,
+  assuranceLabel,
+  confidenceLabel,
+  deliveryLabel,
+  humanize,
+  languageLabel,
+  sentimentLabel,
+} from "@/lib/vocab";
 
 import { AnnexureButton } from "./AnnexureButton";
+import { ReplyComposer } from "./ReplyComposer";
 import { SendDraftButton } from "./SendDraftButton";
+import { StatusControl } from "./StatusControl";
 import { TicketWorkspace } from "./TicketWorkspace";
 import {
   generateAnnexureAction,
   reassignTicketWithToast,
   submitToRBICMSFormAction,
 } from "./actions";
+
+// Default-off so the banker view stays plain language; staff opt in to see the
+// engineering internals (model provenance, JSON payloads, hash chain, traces).
+const TechnicalContext = createContext(false);
+const useTechnical = () => useContext(TechnicalContext);
 
 export function TicketDetailClient({
   ticket,
@@ -69,10 +87,18 @@ export function TicketDetailClient({
   canSend: boolean;
   agents: Agent[] | null;
 }) {
+  const [showTech, setShowTech] = useState(false);
+  const staff = canSend || isCompliance;
   return (
+    <TechnicalContext.Provider value={showTech}>
     <div className="grid grid-cols-12 gap-4">
       <div className="col-span-12 space-y-4 lg:col-span-9">
-        <TicketHeader ticket={ticket} />
+        <TicketHeader
+          ticket={ticket}
+          staff={staff}
+          showTech={showTech}
+          onToggleTech={setShowTech}
+        />
 
         {ticket.incident ? <IncidentBanner incident={ticket.incident} /> : null}
 
@@ -125,7 +151,7 @@ export function TicketDetailClient({
             <OverviewTab ticket={ticket} />
           </TabsContent>
           <TabsContent value="conversation" className="space-y-4">
-            <ConversationTab touches={ticket.channel_touches} />
+            <ConversationTab ticket={ticket} canSend={canSend} />
           </TabsContent>
           <TabsContent value="ai" className="space-y-4">
             <AITab ticket={ticket} canSend={canSend} />
@@ -147,27 +173,61 @@ export function TicketDetailClient({
       <aside className="col-span-12 lg:col-span-3">
         <div className="sticky top-4 space-y-3">
           <SLACard ticket={ticket} />
+          {canSend ? <StatusControl ticket={ticket} /> : null}
+          {ticket.playbook ? (
+            <PlaybookCard
+              playbook={ticket.playbook}
+              ticketId={ticket.id}
+              canCheck={canSend}
+              caseFacts={caseFactsLine(ticket)}
+              collapsible
+            />
+          ) : null}
           <FactsCard ticket={ticket} agents={agents} />
           <ActionsCard ticket={ticket} isCompliance={isCompliance} />
         </div>
       </aside>
     </div>
+    </TechnicalContext.Provider>
   );
 }
 
 // ===== Header ============================================================
 
-function TicketHeader({ ticket }: { ticket: TicketDetail }) {
+function TicketHeader({
+  ticket,
+  staff,
+  showTech,
+  onToggleTech,
+}: {
+  ticket: TicketDetail;
+  staff: boolean;
+  showTech: boolean;
+  onToggleTech: (v: boolean) => void;
+}) {
   return (
-    <header className="space-y-2">
-      <Link
-        href="/tickets"
-        className="inline-flex items-center text-xs text-primary hover:underline"
-      >
-        ← Back to queue
-      </Link>
-      <div className="flex flex-wrap items-baseline gap-3">
-        <h1 className="font-mono text-xl font-semibold tracking-tight text-foreground">
+    <header className="space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <Link
+          href="/tickets"
+          className="inline-flex items-center text-xs text-primary hover:underline"
+        >
+          ← Back to queue
+        </Link>
+        {staff ? (
+          <label className="flex items-center gap-1.5 text-2xs text-muted-foreground">
+            <input
+              type="checkbox"
+              checked={showTech}
+              onChange={(e) => onToggleTech(e.target.checked)}
+              className="h-3 w-3"
+            />
+            Technical details
+          </label>
+        ) : null}
+      </div>
+      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+        <h1 className="font-mono text-lg font-semibold tracking-tight text-foreground">
           {ticket.ticket_no}
         </h1>
         <StatusBadge status={ticket.status} />
@@ -176,11 +236,11 @@ function TicketHeader({ ticket }: { ticket: TicketDetail }) {
         {ticket.rbi_reportable ? (
           <Badge variant="warning">RBI reportable</Badge>
         ) : null}
+        <span className="ml-auto text-2xs text-muted-foreground">
+          {ticket.category_label ?? ticket.category ?? "Uncategorised"} · opened{" "}
+          {new Date(ticket.opened_at).toLocaleString()}
+        </span>
       </div>
-      <p className="text-xs text-muted-foreground">
-        {ticket.category_label ?? ticket.category ?? "Uncategorised"} ·
-        opened {new Date(ticket.opened_at).toLocaleString()}
-      </p>
     </header>
   );
 }
@@ -188,6 +248,7 @@ function TicketHeader({ ticket }: { ticket: TicketDetail }) {
 // ===== Overview tab ======================================================
 
 function OverviewTab({ ticket }: { ticket: TicketDetail }) {
+  const tech = useTechnical();
   return (
     <>
       {ticket.parent_ticket_id ? (
@@ -218,15 +279,22 @@ function OverviewTab({ ticket }: { ticket: TicketDetail }) {
           <Field label="Sub-category">{ticket.sub_category ?? "—"}</Field>
           <Field label="Class"><ClassPill cls={ticket.resolution_class} /></Field>
           <Field label="Severity">{ticket.severity ?? "—"}</Field>
-          <Field label="Sentiment" capitalize>{ticket.sentiment ?? "—"}</Field>
+          <Field label="Sentiment">{sentimentLabel(ticket.sentiment)}</Field>
           <Field label="Product">{ticket.product ?? "—"}</Field>
-          <Field label="Detected language">
-            {ticket.detected_language ?? ticket.primary_language ?? "—"}
+          <Field label="Language">
+            {languageLabel(ticket.detected_language ?? ticket.primary_language)}
           </Field>
-          <Field label="Confidence">
-            {ticket.confidence != null ? ticket.confidence.toFixed(2) : "—"}
-          </Field>
+          <Field label="AI confidence">{confidenceLabel(ticket.confidence)}</Field>
         </Grid>
+        {ticket.key_issues && ticket.key_issues.length > 0 ? (
+          <Callout label="Key issues">
+            <div className="flex flex-wrap gap-1.5">
+              {ticket.key_issues.map((issue, idx) => (
+                <Badge key={idx} variant="muted">{issue}</Badge>
+              ))}
+            </div>
+          </Callout>
+        ) : null}
         {ticket.rationale ? (
           <Callout label="Why this category">{ticket.rationale}</Callout>
         ) : null}
@@ -241,7 +309,7 @@ function OverviewTab({ ticket }: { ticket: TicketDetail }) {
             <Field label="Queue">
               <span className="font-mono">{ticket.queue_name}</span>
             </Field>
-            <Field label="Scope" capitalize>{ticket.queue_scope ?? "—"}</Field>
+            <Field label="Scope">{humanize(ticket.queue_scope)}</Field>
             <Field label="Branch">{ticket.branch_code ?? "—"}</Field>
             <Field label="Customer tier">
               {ticket.customer_tier ?? "STANDARD"}
@@ -260,13 +328,27 @@ function OverviewTab({ ticket }: { ticket: TicketDetail }) {
         </SectionCard>
       ) : null}
 
-      {ticket.classification ? (
+      {ticket.related_tickets && ticket.related_tickets.length > 0 ? (
+        <SectionCard title={`Related tickets (${ticket.related_tickets.length})`}>
+          <p className="mb-2 text-xs text-muted-foreground">
+            Cross-category partial-overlap link (Ops Spec §3 rule 5/6) — kept as
+            separate tickets, associated for the 360 view.
+          </p>
+          <ul className="space-y-1.5 text-sm">
+            {ticket.related_tickets.map((c) => (
+              <ChildTicketItem key={c.id} child={c} />
+            ))}
+          </ul>
+        </SectionCard>
+      ) : null}
+
+      {tech && ticket.classification ? (
         <SectionCard title="Full classification">
           <JSONViewer value={ticket.classification} />
         </SectionCard>
       ) : null}
 
-      {ticket.model_name ? (
+      {tech && ticket.model_name ? (
         <SectionCard title="Provenance">
           <Grid>
             <Field label="Model">{ticket.model_name}</Field>
@@ -282,27 +364,106 @@ function OverviewTab({ ticket }: { ticket: TicketDetail }) {
 
 // ===== Conversation tab ===================================================
 
-function ConversationTab({ touches }: { touches: ChannelTouch[] }) {
-  if (touches.length === 0) {
-    return (
-      <Card>
-        <CardContent className="px-6 py-10 text-center text-sm text-muted-foreground">
-          No messages on file. The Conversation tab will populate once the
-          ticket has channel touches (WhatsApp, email, RBI CMS, etc.).
-        </CardContent>
-      </Card>
-    );
-  }
+function ConversationTab({
+  ticket,
+  canSend,
+}: {
+  ticket: TicketDetail;
+  canSend: boolean;
+}) {
+  const touches = ticket.channel_touches;
+  // Chat model: the thread scrolls inside a bounded panel (newest at the
+  // bottom, ORDER BY received_at ASC), and the composer sits below it always
+  // in view. Beats window-level sticky, which floated the composer over a
+  // thread that never scrolled. max-h is the tunable knob.
+  const threadRef = useRef<HTMLOListElement>(null);
+  useEffect(() => {
+    const el = threadRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [touches.length]);
   return (
-    <ol className="space-y-3">
-      {touches.map((t) => (
-        <ConversationItem key={t.id} touch={t} />
-      ))}
-    </ol>
+    <div className="space-y-4">
+      {touches.length === 0 ? (
+        <Card>
+          <CardContent className="px-6 py-10 text-center text-sm text-muted-foreground">
+            No messages on file. The Conversation tab will populate once the
+            ticket has channel touches (WhatsApp, email, RBI CMS, etc.).
+          </CardContent>
+        </Card>
+      ) : (
+        <ol
+          ref={threadRef}
+          className="max-h-[55vh] space-y-3 overflow-y-auto pr-1"
+        >
+          {touches.map((t) => (
+            <ConversationItem key={t.id} touch={t} />
+          ))}
+        </ol>
+      )}
+      {canSend ? <ReplyComposer ticket={ticket} /> : null}
+    </div>
+  );
+}
+
+function attachmentHref(uri: string): string {
+  return `/api/attachments?uri=${encodeURIComponent(uri)}`;
+}
+
+function formatBytes(n?: number | null): string {
+  if (!n || n <= 0) return "";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+// Renders the attachments carried on a channel_touch. Images preview inline;
+// everything else is a download chip. Bytes stream through the /api/attachments
+// server route so the bearer token never reaches the browser.
+function AttachmentList({ attachments }: { attachments: Attachment[] }) {
+  if (!attachments.length) return null;
+  return (
+    <ul className="mt-2 flex flex-wrap gap-2">
+      {attachments.map((a) => {
+        const isImage = (a.content_type ?? "").startsWith("image/");
+        const label = a.filename || a.content_type || "attachment";
+        const href = attachmentHref(a.uri);
+        return (
+          <li key={a.uri}>
+            <a
+              href={href}
+              target="_blank"
+              rel="noreferrer"
+              title={`${label}${a.size_bytes ? ` · ${formatBytes(a.size_bytes)}` : ""}`}
+              className="block"
+            >
+              {isImage ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={href}
+                  alt={label}
+                  className="max-h-40 rounded-md border border-border object-cover"
+                />
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-border bg-surface-muted px-2 py-1 text-xs text-foreground hover:bg-surface-muted/70">
+                  <span aria-hidden>📎</span>
+                  <span className="max-w-[16rem] truncate">{label}</span>
+                  {a.size_bytes ? (
+                    <span className="text-muted-foreground/80">
+                      {formatBytes(a.size_bytes)}
+                    </span>
+                  ) : null}
+                </span>
+              )}
+            </a>
+          </li>
+        );
+      })}
+    </ul>
   );
 }
 
 function ConversationItem({ touch }: { touch: ChannelTouch }) {
+  const tech = useTechnical();
   const inbound = touch.direction === "in";
   return (
     <li
@@ -320,21 +481,21 @@ function ConversationItem({ touch }: { touch: ChannelTouch }) {
         )}
       >
         <header className="flex items-center gap-2 text-2xs uppercase tracking-wider text-muted-foreground">
-          <Badge variant={inbound ? "muted" : "primary"}>{touch.channel}</Badge>
+          <Badge variant={inbound ? "muted" : "primary"}>{humanize(touch.channel)}</Badge>
           <span>{inbound ? "Customer" : "Bank"}</span>
-          {touch.source_ticket_no ? (
+          {tech && touch.source_ticket_no ? (
             <span className="rounded bg-surface-muted px-1.5 py-0.5 font-mono normal-case text-muted-foreground/80">
               via {touch.source_ticket_no}
             </span>
           ) : null}
           {touch.language ? (
-            <span className="font-mono normal-case text-muted-foreground/80">
-              {touch.language}
+            <span className="normal-case text-muted-foreground/80">
+              {languageLabel(touch.language)}
             </span>
           ) : null}
           {touch.delivery_status ? (
             <span className="normal-case text-muted-foreground/80">
-              · {touch.delivery_status}
+              · {deliveryLabel(touch.delivery_status)}
             </span>
           ) : null}
           <span className="ml-auto normal-case">
@@ -344,7 +505,10 @@ function ConversationItem({ touch }: { touch: ChannelTouch }) {
         <p className="mt-2 whitespace-pre-wrap text-sm text-foreground">
           {touch.raw_content}
         </p>
-        {touch.external_message_id ? (
+        {touch.attachments?.length ? (
+          <AttachmentList attachments={touch.attachments} />
+        ) : null}
+        {tech && touch.external_message_id ? (
           <p className="mt-2 font-mono text-2xs text-muted-foreground/70">
             {touch.external_message_id}
           </p>
@@ -360,14 +524,14 @@ function AITab({ ticket, canSend }: { ticket: TicketDetail; canSend: boolean }) 
   return (
     <>
       {ticket.latest_agent_run ? (
-        <SectionCard title="Agent loop · LangGraph">
+        <SectionCard title="AI assistant">
           <AgentRunPanel run={ticket.latest_agent_run} />
         </SectionCard>
       ) : (
         <Card>
           <CardContent className="px-6 py-8 text-center text-sm text-muted-foreground">
-            No agent run yet. Class B / C tickets trigger the LangGraph loop
-            after triage.
+            The AI assistant has not run on this ticket yet. It runs
+            automatically after triage for tickets that need a drafted reply.
           </CardContent>
         </Card>
       )}
@@ -378,6 +542,7 @@ function AITab({ ticket, canSend }: { ticket: TicketDetail; canSend: boolean }) 
             draft={ticket.latest_draft}
             ticketId={ticket.id}
             canSend={canSend}
+            fourEyesPending={ticket.four_eyes_pending}
           />
         </SectionCard>
       ) : null}
@@ -396,10 +561,13 @@ function AITab({ ticket, canSend }: { ticket: TicketDetail; canSend: boolean }) 
 }
 
 function AgentRunPanel({ run }: { run: AgentRun }) {
+  const tech = useTechnical();
   const findings = (run.findings ?? null) as
     | {
         summary?: string;
-        next_steps?: string[];
+        // next_steps (LLM advice) intentionally not surfaced — the Resolution
+        // playbook owns procedure (deterministic, auditable). The AI tab shows
+        // facts (summary) + committed SLA promises only.
         promised_actions?: Array<{ kind?: string; deadline_days?: number }>;
       }
     | null;
@@ -407,11 +575,11 @@ function AgentRunPanel({ run }: { run: AgentRun }) {
     <div className="space-y-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <AgentStatusBadge status={run.status} />
-        <span className="font-mono text-xs text-muted-foreground">
-          {run.tool_calls} tool call{run.tool_calls === 1 ? "" : "s"}
+        <span className="text-xs text-muted-foreground">
+          {run.tool_calls} automated check{run.tool_calls === 1 ? "" : "s"}
         </span>
         {run.confidence !== null ? (
-          <Badge variant="primary">confidence {run.confidence.toFixed(2)}</Badge>
+          <Badge variant="primary">Confidence: {confidenceLabel(run.confidence)}</Badge>
         ) : null}
         <span className="text-xs text-muted-foreground">
           {new Date(run.started_at).toLocaleString()}
@@ -422,20 +590,18 @@ function AgentRunPanel({ run }: { run: AgentRun }) {
       </div>
 
       {run.error ? (
-        <Callout tone="destructive" label="Error">{run.error}</Callout>
+        tech ? (
+          <Callout tone="destructive" label="Error">{run.error}</Callout>
+        ) : (
+          <Callout tone="destructive" label="Note">
+            The AI assistant could not complete automatically — please review
+            and reply manually.
+          </Callout>
+        )
       ) : null}
 
       {findings?.summary ? (
         <Callout label="Summary">{findings.summary}</Callout>
-      ) : null}
-      {Array.isArray(findings?.next_steps) && findings.next_steps.length > 0 ? (
-        <Callout label="Next steps">
-          <ul className="ml-4 list-disc space-y-0.5">
-            {findings.next_steps.map((step, idx) => (
-              <li key={idx}>{step}</li>
-            ))}
-          </ul>
-        </Callout>
       ) : null}
       {Array.isArray(findings?.promised_actions) &&
       findings.promised_actions.length > 0 ? (
@@ -453,7 +619,7 @@ function AgentRunPanel({ run }: { run: AgentRun }) {
         </Callout>
       ) : null}
 
-      {run.trace && run.trace.length > 0 ? (
+      {tech && run.trace && run.trace.length > 0 ? (
         <details className="rounded-md border border-border bg-surface-muted/60 p-3">
           <summary className="cursor-pointer text-2xs font-medium uppercase tracking-wider text-muted-foreground">
             Tool-call trace · {run.trace.length} step{run.trace.length === 1 ? "" : "s"}
@@ -516,25 +682,33 @@ function DraftPanel({
   draft,
   ticketId,
   canSend,
+  fourEyesPending,
 }: {
   draft: DraftReply;
   ticketId: string;
   canSend: boolean;
+  fourEyesPending: boolean;
 }) {
+  const tech = useTechnical();
   return (
     <div className="space-y-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
         <AutoSendBadge autoSend={draft.auto_send} sent={draft.sent} />
-        <Badge variant="muted">{draft.language}</Badge>
-        <Badge variant="muted">{draft.channel.replace("_", " ")}</Badge>
-        <Badge variant="primary">confidence {draft.confidence.toFixed(2)}</Badge>
+        <Badge variant="muted">{languageLabel(draft.language)}</Badge>
+        <Badge variant="muted">{humanize(draft.channel)}</Badge>
+        <Badge variant="primary">Confidence: {confidenceLabel(draft.confidence)}</Badge>
+        <SupervisorBadge review={draft.review} />
         <span className="text-xs text-muted-foreground">
           {new Date(draft.created_at).toLocaleString()}
         </span>
       </div>
 
       {canSend ? (
-        <SendDraftButton ticketId={ticketId} alreadySent={draft.sent} />
+        <SendDraftButton
+          ticketId={ticketId}
+          alreadySent={draft.sent}
+          fourEyesPending={fourEyesPending}
+        />
       ) : null}
 
       {draft.subject ? (
@@ -567,7 +741,7 @@ function DraftPanel({
                       </span>
                     ) : null}
                   </div>
-                  {c.relevance != null ? (
+                  {tech && c.relevance != null ? (
                     <span className="font-mono text-2xs text-muted-foreground">
                       r={c.relevance.toFixed(2)}
                     </span>
@@ -653,6 +827,7 @@ function AuditEventItem({
   event: AuditEvent;
   index: number;
 }) {
+  const tech = useTechnical();
   const [showState, setShowState] = useState(false);
   const hasState = event.before_state || event.after_state;
   return (
@@ -662,11 +837,11 @@ function AuditEventItem({
           <span className="font-mono text-2xs text-muted-foreground/70">
             #{index + 1}
           </span>
-          <Badge variant="muted">{event.actor_type}</Badge>
-          <span className="font-mono text-xs text-foreground">
-            {event.action}
+          <Badge variant="muted">{actorLabel(event.actor_type)}</Badge>
+          <span className="text-xs text-foreground">
+            {humanize(event.action)}
           </span>
-          <Badge variant="outline">{event.scope}</Badge>
+          <Badge variant="outline">{humanize(event.scope)}</Badge>
         </div>
         <span className="text-2xs text-muted-foreground">
           {new Date(event.at).toLocaleString()}
@@ -675,16 +850,18 @@ function AuditEventItem({
       {event.reason ? (
         <p className="mt-1.5 text-xs text-muted-foreground">{event.reason}</p>
       ) : null}
-      <div className="mt-2 flex items-center gap-3 font-mono text-2xs text-muted-foreground/80">
-        <span title={event.prev_hash}>
-          prev <span className="text-muted-foreground">{event.prev_hash.slice(0, 12)}…</span>
-        </span>
-        <ChevronRight className="h-3 w-3" />
-        <span title={event.this_hash}>
-          this <span className="text-foreground">{event.this_hash.slice(0, 12)}…</span>
-        </span>
-      </div>
-      {hasState ? (
+      {tech ? (
+        <div className="mt-2 flex items-center gap-3 font-mono text-2xs text-muted-foreground/80">
+          <span title={event.prev_hash}>
+            prev <span className="text-muted-foreground">{event.prev_hash.slice(0, 12)}…</span>
+          </span>
+          <ChevronRight className="h-3 w-3" />
+          <span title={event.this_hash}>
+            this <span className="text-foreground">{event.this_hash.slice(0, 12)}…</span>
+          </span>
+        </div>
+      ) : null}
+      {tech && hasState ? (
         <>
           <button
             type="button"
@@ -759,15 +936,18 @@ function AnnexurePanel({
   report: AnnexureReport | null;
   canGenerate: boolean;
 }) {
+  const tech = useTechnical();
   if (report) {
     const short = report.file_hash.slice(0, 12);
     return (
       <div className="space-y-3 text-sm">
         <div className="flex flex-wrap items-center gap-2">
           <Badge variant="success">generated</Badge>
-          <span className="font-mono text-xs text-muted-foreground">
-            {short}…
-          </span>
+          {tech ? (
+            <span className="font-mono text-xs text-muted-foreground">
+              {short}…
+            </span>
+          ) : null}
           <span className="text-xs text-muted-foreground">
             {new Date(report.generated_at).toLocaleString()}
           </span>
@@ -964,6 +1144,44 @@ function formatDuration(ms: number): string {
   return `${minutes}m`;
 }
 
+// Deterministic per-ticket facts for the playbook header — pulled from the
+// agent's check_transaction tool result + the draft's top citation. No LLM
+// call, so nothing here can hallucinate. Returns null when there's nothing
+// concrete (e.g. informational Class-A tickets with no transaction).
+function caseFactsLine(ticket: TicketDetail): string | null {
+  const parts: string[] = [];
+  const txn = findCheckTransaction(ticket.latest_agent_run?.trace ?? null);
+  if (txn) {
+    if (txn.rrn) parts.push(`RRN ${String(txn.rrn)}`);
+    const amt = txn.amount_inr;
+    if (typeof amt === "number") parts.push(`₹${amt.toLocaleString("en-IN")}`);
+    else if (amt) parts.push(`₹${String(amt)}`);
+    if (txn.status) parts.push(String(txn.status).replace(/_/g, " "));
+  }
+  const cite = ticket.latest_draft?.citations?.[0];
+  const ref = cite?.paragraph_ref ?? cite?.source_title;
+  if (ref) parts.push(`Ref: ${ref}`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function findCheckTransaction(
+  trace: AgentTraceStep[] | null,
+): Record<string, unknown> | null {
+  if (!trace) return null;
+  for (const s of trace) {
+    if (
+      s.kind === "tool_result" &&
+      s.tool_name === "check_transaction" &&
+      s.output &&
+      typeof s.output === "object"
+    ) {
+      const out = s.output as Record<string, unknown>;
+      if (out.status !== "not_found") return out;
+    }
+  }
+  return null;
+}
+
 function FactsCard({ ticket, agents }: { ticket: TicketDetail; agents: Agent[] | null }) {
   return (
     <Card>
@@ -971,11 +1189,15 @@ function FactsCard({ ticket, agents }: { ticket: TicketDetail; agents: Agent[] |
         <CardTitle className="text-sm">Details</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2 pt-0 text-xs">
-        <FactRow label="Customer" value={ticket.customer_phone ?? "—"} mono />
+        <FactRow label="Customer" value={ticket.customer_name ?? "Unidentified"} />
+        {ticket.customer_cif ? (
+          <FactRow label="CIF" value={ticket.customer_cif} mono />
+        ) : null}
+        <FactRow label="Phone" value={ticket.customer_phone ?? "—"} mono />
         <FactRow label="Tier" value={ticket.customer_tier ?? "STANDARD"} />
         <FactRow
-          label="Assurance"
-          value={ticket.assurance_tier}
+          label="Identity"
+          value={assuranceLabel(ticket.assurance_tier)}
         />
         {ticket.queue_name ? (
           <FactRow label="Queue" value={ticket.queue_name} mono />
@@ -1266,6 +1488,7 @@ function IOReviewItem({ review }: { review: IOReview }) {
 }
 
 function OpsActionItem({ action }: { action: OpsAction }) {
+  const tech = useTechnical();
   const variant: Record<OpsActionStatus, "muted" | "primary" | "success" | "destructive" | "warning"> = {
     requested:   "muted",
     authorised:  "primary",
@@ -1278,7 +1501,7 @@ function OpsActionItem({ action }: { action: OpsAction }) {
     <li className="rounded-md border border-border bg-card p-3">
       <div className="flex items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-xs text-foreground">{action.kind}</span>
+          <span className="text-xs text-foreground">{humanize(action.kind)}</span>
           <Badge variant={variant[action.status]}>
             {action.status.replace("_", " ")}
           </Badge>
@@ -1293,7 +1516,7 @@ function OpsActionItem({ action }: { action: OpsAction }) {
       {action.failed_reason ? (
         <p className="mt-1 text-xs text-destructive">{action.failed_reason}</p>
       ) : null}
-      {action.result_payload ? (
+      {tech && action.result_payload ? (
         <div className="mt-2 rounded bg-surface-muted/80 p-2">
           <JSONViewer value={action.result_payload} />
         </div>
@@ -1304,36 +1527,41 @@ function OpsActionItem({ action }: { action: OpsAction }) {
 
 function IncidentBanner({ incident }: { incident: Incident }) {
   return (
-    <Card className="border-warning/40 bg-warning-soft">
-      <CardContent className="space-y-1 p-3 text-sm">
-        <div className="flex flex-wrap items-center gap-2">
-          <SeverityBadge severity={incident.severity} />
-          <span className="font-medium text-foreground">
-            Part of incident INC-{incident.id.slice(0, 8)}
-          </span>
-          <span className="text-xs text-muted-foreground">
-            {incident.affected_ticket_count} tickets ·
-            {" "}{incident.affected_customer_count} customers
-          </span>
-          {incident.geo_city ? (
-            <span className="text-xs text-muted-foreground">
-              · {incident.geo_city}
+    <Link href={`/incidents/${incident.id}`} className="block">
+      <Card className="border-warning/40 bg-warning-soft transition-colors hover:bg-warning-soft/70">
+        <CardContent className="space-y-1 p-3 text-sm">
+          <div className="flex flex-wrap items-center gap-2">
+            <SeverityBadge severity={incident.severity} />
+            <span className="font-medium text-foreground">
+              Part of incident INC-{incident.id.slice(0, 8)}
             </span>
-          ) : null}
-          {incident.affected_category ? (
             <span className="text-xs text-muted-foreground">
-              · {incident.affected_category.replace(/_/g, " ")}
+              {incident.affected_ticket_count} tickets ·
+              {" "}{incident.affected_customer_count} customers
             </span>
+            {incident.geo_city ? (
+              <span className="text-xs text-muted-foreground">
+                · {incident.geo_city}
+              </span>
+            ) : null}
+            {incident.affected_category ? (
+              <span className="text-xs text-muted-foreground">
+                · {incident.affected_category.replace(/_/g, " ")}
+              </span>
+            ) : null}
+            <span className="ml-auto inline-flex items-center text-xs font-medium text-primary">
+              View incident <ChevronRight className="h-3 w-3" />
+            </span>
+          </div>
+          {incident.root_cause_hypothesis ? (
+            <p className="text-xs text-foreground/80">
+              <span className="font-medium">Root cause hypothesis:</span>{" "}
+              {incident.root_cause_hypothesis}
+            </p>
           ) : null}
-        </div>
-        {incident.root_cause_hypothesis ? (
-          <p className="text-xs text-foreground/80">
-            <span className="font-medium">Root cause hypothesis:</span>{" "}
-            {incident.root_cause_hypothesis}
-          </p>
-        ) : null}
-      </CardContent>
-    </Card>
+        </CardContent>
+      </Card>
+    </Link>
   );
 }
 
@@ -1389,4 +1617,20 @@ function AutoSendBadge({ autoSend, sent }: { autoSend: boolean; sent: boolean })
   if (sent) return <Badge variant="success">sent</Badge>;
   if (autoSend) return <Badge variant="primary">ready · auto-send</Badge>;
   return <Badge variant="warning">ready · awaiting HITL</Badge>;
+}
+
+// The supervisor/critic verdict on the draft. Hidden when the critic didn't
+// run (skipped — e.g. no real LLM configured).
+function SupervisorBadge({ review }: { review: DraftReply["review"] }) {
+  if (!review || review.verdict === "skipped") return null;
+  if (review.verdict === "pass")
+    return <Badge variant="success">Supervisor check: passed</Badge>;
+  const title = review.issues && review.issues.length ? review.issues.join("; ") : undefined;
+  return (
+    <span title={title}>
+      <Badge variant={review.verdict === "escalate" ? "destructive" : "warning"}>
+        Supervisor check: {review.verdict === "escalate" ? "escalate" : "needs revision"}
+      </Badge>
+    </span>
+  );
 }

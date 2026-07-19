@@ -50,10 +50,11 @@ const serviceName = "scheduler"
 const activeStatuses = `('open','triaged','assigned','in_review','awaiting_third_party','escalated')`
 
 type config struct {
-	tickInterval        time.Duration
-	classCUnpickedAfter time.Duration
-	autoCloseAfter      time.Duration
-	breachWarnFraction  float64
+	tickInterval         time.Duration
+	classCUnpickedAfter  time.Duration
+	autoCloseAfter       time.Duration
+	ioReviewOverdueAfter time.Duration
+	breachWarnFraction   float64
 
 	// Business-hours calendar (SLA windows are consumed in business time).
 	loc          *time.Location
@@ -79,6 +80,27 @@ func slaForSeverity(sev string) (response, resolution int) {
 		return v.response, v.resolution
 	}
 	return severitySLA["P3"].response, severitySLA["P3"].resolution
+}
+
+// categorySLA overrides the severity default for regulator-time-critical
+// categories: failed money-movement disputes follow NPCI/RBI-stipulated
+// turnaround times, not the generic severity matrix (Ops Spec §7, RBI TAT
+// harmonisation). Demo-compressed to minutes — real NPCI auto-reversal TAT is
+// T+5 working days with ₹100/day compensation beyond.
+var categorySLA = map[string]struct{ response, resolution int }{
+	"upi_dispute":       {30, 720},
+	"neft_imps_dispute": {30, 720},
+	"atm_dispute":       {30, 720},
+	"card_dispute":      {30, 720},
+}
+
+// slaFor returns the TAT for a ticket: a category-specific regulatory TAT when
+// one applies, else the severity default.
+func slaFor(category, severity string) (response, resolution int) {
+	if v, ok := categorySLA[category]; ok {
+		return v.response, v.resolution
+	}
+	return slaForSeverity(severity)
 }
 
 func main() {
@@ -129,14 +151,15 @@ func main() {
 
 func loadConfig() (config, error) {
 	cfg := config{
-		tickInterval:        30 * time.Second,
-		classCUnpickedAfter: 15 * time.Minute,
-		autoCloseAfter:      7 * 24 * time.Hour,
-		breachWarnFraction:  0.75,
-		bizStartHour:        9,
-		bizEndHour:          18,
-		businessDays:        []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday},
-		regulatoryDL:        30 * 24 * time.Hour,
+		tickInterval:         30 * time.Second,
+		classCUnpickedAfter:  15 * time.Minute,
+		autoCloseAfter:       7 * 24 * time.Hour,
+		ioReviewOverdueAfter: 30 * 24 * time.Hour, // RBI IO decision window; override low for demos
+		breachWarnFraction:   0.75,
+		bizStartHour:         9,
+		bizEndHour:           18,
+		businessDays:         []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday},
+		regulatoryDL:         30 * 24 * time.Hour,
 	}
 	tz := os.Getenv("SLA_TIMEZONE")
 	if tz == "" {
@@ -174,6 +197,13 @@ func loadConfig() (config, error) {
 			return cfg, fmt.Errorf("CLASS_C_UNPICKED_MINUTES must be a positive integer, got %q", v)
 		}
 		cfg.classCUnpickedAfter = time.Duration(n) * time.Minute
+	}
+	if v := os.Getenv("IO_REVIEW_OVERDUE_MINUTES"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return cfg, fmt.Errorf("IO_REVIEW_OVERDUE_MINUTES must be a positive integer, got %q", v)
+		}
+		cfg.ioReviewOverdueAfter = time.Duration(n) * time.Minute
 	}
 	if v := os.Getenv("AUTOCLOSE_AFTER_MINUTES"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -234,6 +264,7 @@ func (s *scheduler) runAll(ctx context.Context) {
 		{"sla_warn", s.slaBreachWarnings},
 		{"sla_breach", s.slaBreaches},
 		{"class_c_unpicked", s.classCUnpicked},
+		{"io_review_overdue", s.ioReviewOverdue},
 		{"auto_close", s.autoClose},
 	} {
 		n, err := job.fn(ctx)
@@ -253,7 +284,7 @@ func (s *scheduler) runAll(ctx context.Context) {
 // RB-IOS deadline, a plain 24x7 calendar clock. Records sla_events('started').
 func (s *scheduler) startSLAClocks(ctx context.Context) (int, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, COALESCE(severity,'P3'), opened_at
+		SELECT id, COALESCE(severity,'P3'), COALESCE(category,''), opened_at
 		  FROM tickets
 		 WHERE deleted_at IS NULL
 		   AND sla_resolution_deadline IS NULL
@@ -265,12 +296,13 @@ func (s *scheduler) startSLAClocks(ctx context.Context) (int, error) {
 	type cand struct {
 		id       uuid.UUID
 		severity string
+		category string
 		opened   time.Time
 	}
 	var cands []cand
 	for rows.Next() {
 		var c cand
-		if err := rows.Scan(&c.id, &c.severity, &c.opened); err != nil {
+		if err := rows.Scan(&c.id, &c.severity, &c.category, &c.opened); err != nil {
 			rows.Close()
 			return 0, err
 		}
@@ -283,7 +315,7 @@ func (s *scheduler) startSLAClocks(ctx context.Context) (int, error) {
 
 	n := 0
 	for _, c := range cands {
-		respMin, resMin := slaForSeverity(c.severity)
+		respMin, resMin := slaFor(c.category, c.severity)
 		warnMin := int(float64(resMin) * s.cfg.breachWarnFraction)
 		respDL := s.cal.AddBusinessMinutes(c.opened, respMin)
 		resDL := s.cal.AddBusinessMinutes(c.opened, resMin)
@@ -307,7 +339,7 @@ func (s *scheduler) startSLAClocks(ctx context.Context) (int, error) {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO sla_events (ticket_id, event_type, reason)
 			VALUES ($1, 'started', $2)`,
-			c.id, fmt.Sprintf("severity %s: resolution due %s (business time)", c.severity, resDL.UTC().Format(time.RFC3339))); err != nil {
+			c.id, fmt.Sprintf("category=%s severity=%s: resolution due %s (business time)", c.category, c.severity, resDL.UTC().Format(time.RFC3339))); err != nil {
 			_ = tx.Rollback(ctx)
 			return n, err
 		}
@@ -633,6 +665,72 @@ func (s *scheduler) classCUnpicked(ctx context.Context) (int, error) {
 	return n, nil
 }
 
+// ioReviewOverdue escalates Internal Ombudsman reviews left undecided past the
+// mandated decision window (RBI IO Directions). Fires automatically — no human
+// trigger — once per review, dedup-guarded by (ticket_id, 'io_review_overdue').
+func (s *scheduler) ioReviewOverdue(ctx context.Context) (int, error) {
+	cutoff := time.Now().Add(-s.cfg.ioReviewOverdueAfter)
+	rows, err := s.pool.Query(ctx, `
+		SELECT ior.ticket_id, ior.requested_at
+		  FROM internal_ombudsman_reviews ior
+		 WHERE (ior.decision IS NULL OR ior.decision = 'pending')
+		   AND ior.requested_at < $1
+		   AND NOT EXISTS (
+		         SELECT 1 FROM escalations e
+		          WHERE e.ticket_id = ior.ticket_id AND e.reason = 'io_review_overdue')
+		 LIMIT 500`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	type cand struct {
+		id  uuid.UUID
+		req time.Time
+	}
+	var cands []cand
+	for rows.Next() {
+		var c cand
+		if err := rows.Scan(&c.id, &c.req); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		cands = append(cands, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	n := 0
+	for _, c := range cands {
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return n, err
+		}
+		detail := fmt.Sprintf(
+			"Internal Ombudsman review pending since %s, past the %s decision window",
+			c.req.UTC().Format(time.RFC3339), s.cfg.ioReviewOverdueAfter)
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO escalations (ticket_id, escalation_to_role, reason, reason_detail, escalation_level)
+			VALUES ($1, 'compliance', 'io_review_overdue', $2, 5)`, c.id, detail); err != nil {
+			_ = tx.Rollback(ctx)
+			return n, err
+		}
+		after, _ := json.Marshal(map[string]any{"reason": "io_review_overdue", "to_role": "compliance", "level": 5})
+		tid := c.id
+		if _, err := audit.AppendInTx(ctx, tx, audit.Event{
+			Scope: "ticket", TicketID: &tid, ActorType: "system",
+			ActorID: "scheduler", Action: "escalation_triggered", AfterState: after, Reason: detail,
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			return n, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return n, err
+		}
+		n++
+	}
+	return n, nil
+}
+
 // autoClose transitions resolved tickets to 'closed' once the close window
 // elapses with no further inbound customer message (Ops Spec §10).
 func (s *scheduler) autoClose(ctx context.Context) (int, error) {
@@ -659,11 +757,21 @@ func (s *scheduler) autoClose(ctx context.Context) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if _, err := tx.Exec(ctx, `
+		// Four-eyes gate: a pending co-sign (e.g. close_without_reply) holds the
+		// auto-close, same as the manual/dispatch resolve paths. RowsAffected==0
+		// means either already closed or held — skip without emitting a close.
+		ct, err := tx.Exec(ctx, `
 			UPDATE tickets SET status = 'closed', closed_at = NOW()
-			 WHERE id = $1 AND status = 'resolved'`, id); err != nil {
+			 WHERE id = $1 AND status = 'resolved'
+			   AND NOT EXISTS (SELECT 1 FROM four_eyes_requests f
+			                    WHERE f.ticket_id = $1 AND f.status = 'pending')`, id)
+		if err != nil {
 			_ = tx.Rollback(ctx)
 			return n, err
+		}
+		if ct.RowsAffected() == 0 {
+			_ = tx.Rollback(ctx)
+			continue
 		}
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO sla_events (ticket_id, event_type, reason)

@@ -21,7 +21,7 @@
             "channel": {
               "type": "string",
               "description": "Channel the reply should be dispatched on. Determined by reply-channel rules (see master plan §7.3).",
-              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter"]
+              "enum": ["whatsapp", "email", "ivr_callback", "rbi_cms", "twitter_dm", "sms", "letter", "telegram"]
             },
             "recipient": {
               "type": "object",
@@ -32,7 +32,8 @@
                 "whatsapp_number": { "type": ["string", "null"], "pattern": "^\\+?[0-9]{10,15}$" },
                 "twitter_handle": { "type": ["string", "null"] },
                 "rbi_cms_complaint_id": { "type": ["string", "null"] },
-                "postal_address": { "type": ["string", "null"] }
+                "postal_address": { "type": ["string", "null"] },
+                "telegram_chat_id": { "type": ["string", "null"] }
               }
             },
             "language": {

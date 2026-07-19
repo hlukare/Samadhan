@@ -1,28 +1,50 @@
 import Link from "next/link";
 import {
-  AlertTriangle,
+  Activity,
   Bot,
   Clock,
+  Gauge,
   Inbox,
   ShieldAlert,
+  Timer,
   Users,
 } from "lucide-react";
 
-import { Sparkline } from "@/components/dashboard/Sparkline";
+import { DrillBreakdown } from "@/components/analytics/DrillBreakdown";
+import { AnalyticsFilterBar } from "@/components/analytics/FilterBar";
+import { KpiTile, Panel } from "@/components/analytics/primitives";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import {
+  fetchAnalyticsDimensions,
+  fetchBreakdown,
   fetchDashboardSummary,
+  fetchMe,
+  fetchScopeKPIs,
   type ActivityRow,
+  type AnalyticsDimensions,
+  type BreakdownResponse,
   type DashboardSummary,
   type P0IncidentRow,
+  type ScopeKPIs,
   type SLAAtRiskRow,
 } from "@/lib/api";
+import {
+  GROUP_BY_FIELD,
+  parseFiltersFromObject,
+  type AnalyticsFilters,
+} from "@/lib/analytics-filters";
 import { cn } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
-export default async function DashboardPage() {
+const MGMT_ROLES = ["supervisor", "compliance", "admin"];
+
+export default async function DashboardPage({
+  searchParams,
+}: {
+  searchParams: Record<string, string | string[] | undefined>;
+}) {
   let summary: DashboardSummary | null = null;
   let error: string | null = null;
 
@@ -52,58 +74,97 @@ export default async function DashboardPage() {
 
   const { kpis, sparklines, sla_at_risk, p0_incidents, activity } = summary;
 
+  // Analytics BI section (filter / drill / export) — management roles only; the
+  // gateway gates these endpoints, so agents/ops just see the live-ops view.
+  const filters = parseFiltersFromObject(searchParams);
+  const rawGb = typeof searchParams.gb === "string" ? searchParams.gb : "city";
+  const groupBy = rawGb in GROUP_BY_FIELD ? rawGb : "city";
+
+  let isMgmt = false;
+  try {
+    const me = await fetchMe();
+    isMgmt = me.roles.some((r) => MGMT_ROLES.includes(r));
+  } catch {
+    isMgmt = false;
+  }
+
+  let dims: AnalyticsDimensions | null = null;
+  let scope: ScopeKPIs | null = null;
+  let breakdown: BreakdownResponse | null = null;
+  if (isMgmt) {
+    try {
+      [dims, scope, breakdown] = await Promise.all([
+        fetchAnalyticsDimensions(),
+        fetchScopeKPIs(filters),
+        fetchBreakdown(filters, groupBy),
+      ]);
+    } catch {
+      // analytics section degrades to hidden rather than breaking the dashboard
+    }
+  }
+
   return (
     <div className="space-y-6">
       <PageHeader generatedAt={summary.generated_at} />
 
+      {isMgmt && dims && scope && breakdown ? (
+        <AnalyticsScope
+          dims={dims}
+          scope={scope}
+          breakdown={breakdown}
+          groupBy={groupBy}
+          filters={filters}
+        />
+      ) : null}
+
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <KPICard
+        <KpiTile
           label="Tickets · 24h"
           value={kpis.tickets_opened_24h}
-          delta={kpis.tickets_opened_24h - kpis.tickets_opened_24_48h}
-          hint="opened in the last 24h"
           icon={<Inbox className="h-4 w-4" />}
-          spark={sparklines.opened_hourly}
           tone="primary"
+          delta={kpis.tickets_opened_24h - kpis.tickets_opened_24_48h}
+          higherIsBad
+          hint="opened in the last 24h · vs prior 24h"
+          spark={sparklines.opened_hourly}
         />
-        <KPICard
+        <KpiTile
           label="Resolved · 24h"
           value={kpis.tickets_resolved_24h}
-          delta={kpis.tickets_resolved_24h - kpis.tickets_resolved_24_48h}
-          hint={`${kpis.auto_resolved_24h} auto-resolved (Class A)`}
           icon={<Bot className="h-4 w-4" />}
-          spark={sparklines.resolved_hourly}
           tone="success"
+          delta={kpis.tickets_resolved_24h - kpis.tickets_resolved_24_48h}
+          higherIsBad={false}
+          hint={`${kpis.auto_resolved_24h} auto-resolved (Class A)`}
+          spark={sparklines.resolved_hourly}
         />
-        <KPICard
+        <KpiTile
           label="SLA at risk"
           value={kpis.sla_at_risk_count}
-          hint="deadline within 4h"
           icon={<Clock className="h-4 w-4" />}
           tone={kpis.sla_at_risk_count > 0 ? "warning" : "muted"}
+          hint="deadline within 4h"
         />
-        <KPICard
+        <KpiTile
           label="Active incidents"
           value={kpis.active_incidents}
-          hint={`${kpis.escalated_open} escalated · ${kpis.awaiting_triage} awaiting triage`}
           icon={<ShieldAlert className="h-4 w-4" />}
           tone={kpis.active_incidents > 0 ? "brand" : "muted"}
+          hint={`${kpis.escalated_open} escalated · ${kpis.awaiting_triage} awaiting triage`}
         />
       </section>
 
       <section className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <ClassMixCard
+        <ClassMixPanel
           a={kpis.class_a_24h}
           b={kpis.class_b_24h}
           c={kpis.class_c_24h}
         />
-        <SLAAtRiskCard rows={sla_at_risk} />
-        <P0IncidentsCard rows={p0_incidents} />
+        <SLAAtRiskPanel rows={sla_at_risk} />
+        <P0IncidentsPanel rows={p0_incidents} />
       </section>
 
-      <section>
-        <ActivityFeedCard rows={activity} />
-      </section>
+      <ActivityFeedPanel rows={activity} />
     </div>
   );
 }
@@ -128,121 +189,98 @@ function PageHeader({ generatedAt }: { generatedAt?: string }) {
   );
 }
 
-// ----- KPI card -----------------------------------------------------------
+// ----- Analytics BI scope (filter + KPIs + drill) -------------------------
 
-type Tone = "primary" | "success" | "warning" | "brand" | "muted";
-
-const toneStroke: Record<Tone, string> = {
-  primary: "stroke-primary",
-  success: "stroke-success",
-  warning: "stroke-warning",
-  brand:   "stroke-destructive",
-  muted:   "stroke-muted-foreground",
-};
-const toneFill: Record<Tone, string> = {
-  primary: "fill-primary/10",
-  success: "fill-success/10",
-  warning: "fill-warning/10",
-  brand:   "fill-destructive/10",
-  muted:   "fill-muted",
-};
-const toneIcon: Record<Tone, string> = {
-  primary: "text-primary",
-  success: "text-success",
-  warning: "text-warning",
-  brand:   "text-destructive",
-  muted:   "text-muted-foreground",
-};
-
-function KPICard({
-  label,
-  value,
-  delta,
-  hint,
-  icon,
-  spark,
-  tone,
+function AnalyticsScope({
+  dims,
+  scope,
+  breakdown,
+  groupBy,
+  filters,
 }: {
-  label: string;
-  value: number;
-  delta?: number;
-  hint: string;
-  icon: React.ReactNode;
-  spark?: number[];
-  tone: Tone;
+  dims: AnalyticsDimensions;
+  scope: ScopeKPIs;
+  breakdown: BreakdownResponse;
+  groupBy: string;
+  filters: AnalyticsFilters;
 }) {
+  const resolvedPct =
+    scope.total > 0 ? Math.round((scope.resolved / scope.total) * 100) : 0;
+  const avgRes =
+    scope.avg_resolution_hours >= 48
+      ? `${(scope.avg_resolution_hours / 24).toFixed(1)}d`
+      : `${scope.avg_resolution_hours.toFixed(1)}h`;
   return (
-    <Card className="overflow-hidden">
-      <CardContent className="p-5">
-        <div className="flex items-center justify-between">
-          <span className="text-2xs font-medium uppercase tracking-wider text-muted-foreground">
-            {label}
-          </span>
-          <span className={cn(toneIcon[tone])}>{icon}</span>
-        </div>
-        <div className="mt-3 flex items-baseline gap-2">
-          <span className="text-3xl font-semibold tabular-nums tracking-tight text-foreground">
-            {value}
-          </span>
-          {typeof delta === "number" && delta !== 0 ? (
-            <DeltaPill delta={delta} />
-          ) : null}
-        </div>
-        <p className="mt-1 text-xs text-muted-foreground">{hint}</p>
-        {spark && spark.length > 0 ? (
-          <div className="mt-4 -mx-1 h-9">
-            <Sparkline
-              values={spark}
-              strokeClassName={toneStroke[tone]}
-              fillClassName={toneFill[tone]}
-              className="block h-9 w-full"
-            />
-          </div>
-        ) : null}
-      </CardContent>
-    </Card>
-  );
-}
-
-function DeltaPill({ delta }: { delta: number }) {
-  const sign = delta > 0 ? "+" : "";
-  const positive = delta > 0;
-  // For "opened" a rising count is bad-ish, for "resolved" it's good. We
-  // keep it tone-neutral here — the parent's tone communicates direction.
-  return (
-    <span
-      className={cn(
-        "rounded-sm px-1 py-0.5 font-mono text-2xs",
-        positive
-          ? "bg-warning-soft text-warning"
-          : "bg-success-soft text-success",
-      )}
-    >
-      {sign}
-      {delta} vs 24h prior
-    </span>
+    <section className="space-y-3">
+      <AnalyticsFilterBar dimensions={dims} />
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <KpiTile
+          label="Complaints"
+          value={scope.total.toLocaleString()}
+          icon={<Inbox className="h-4 w-4" />}
+          tone="primary"
+          hint={`over last ${scope.window_days}d in scope`}
+        />
+        <KpiTile
+          label="Resolved"
+          value={`${resolvedPct}%`}
+          icon={<Bot className="h-4 w-4" />}
+          tone="success"
+          hint={`${scope.resolved.toLocaleString()} of ${scope.total.toLocaleString()}`}
+        />
+        <KpiTile
+          label="SLA breached"
+          value={`${scope.breached_pct.toFixed(1)}%`}
+          icon={<Timer className="h-4 w-4" />}
+          tone="warning"
+          valueTone={scope.breached_pct > 10 ? "destructive" : undefined}
+          hint="of in-scope complaints"
+        />
+        <KpiTile
+          label="Avg resolution"
+          value={avgRes}
+          icon={<Gauge className="h-4 w-4" />}
+          tone="muted"
+          hint="open → resolved"
+        />
+        <KpiTile
+          label="Customers"
+          value={scope.customers.toLocaleString()}
+          icon={<Users className="h-4 w-4" />}
+          tone="muted"
+          hint="distinct complainants"
+        />
+        <KpiTile
+          label="Wealth / VIP"
+          value={scope.wealth_vip.toLocaleString()}
+          icon={<ShieldAlert className="h-4 w-4" />}
+          tone={scope.wealth_vip > 0 ? "brand" : "muted"}
+          hint="priority-tier complaints"
+        />
+      </div>
+      <DrillBreakdown
+        rows={breakdown.rows}
+        groupBy={groupBy}
+        filters={filters}
+        total={breakdown.total}
+      />
+    </section>
   );
 }
 
 // ----- Class A/B/C mix ----------------------------------------------------
 
-function ClassMixCard({ a, b, c }: { a: number; b: number; c: number }) {
+function ClassMixPanel({ a, b, c }: { a: number; b: number; c: number }) {
   const total = a + b + c;
   const pct = (n: number) => (total === 0 ? 0 : Math.round((n / total) * 100));
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle>Resolution mix · 24h</CardTitle>
-        <p className="text-xs text-muted-foreground">
-          {total} tickets categorised
-        </p>
-      </CardHeader>
-      <CardContent className="space-y-3">
+    <Panel title="Resolution mix · 24h" subtitle={`${total} tickets categorised`}>
+      <div className="space-y-3">
         <MixRow label="A · AI auto-resolvable" count={a} pct={pct(a)} tone="success" />
         <MixRow label="B · AI ack + ops action" count={b} pct={pct(b)} tone="primary" />
-        <MixRow label="C · always HITL"          count={c} pct={pct(c)} tone="brand" />
-      </CardContent>
-    </Card>
+        <MixRow label="C · always HITL" count={c} pct={pct(c)} tone="brand" />
+      </div>
+    </Panel>
   );
 }
 
@@ -260,7 +298,7 @@ function MixRow({
   const bar = {
     success: "bg-success",
     primary: "bg-primary",
-    brand:   "bg-destructive",
+    brand: "bg-destructive",
   }[tone];
   return (
     <div>
@@ -277,39 +315,62 @@ function MixRow({
   );
 }
 
+// ----- shared table chrome ------------------------------------------------
+
+const TH = "py-1.5 text-left text-2xs font-medium uppercase tracking-wider text-muted-foreground";
+const TD = "py-2 align-middle";
+
+function EmptyRow({ children }: { children: React.ReactNode }) {
+  return (
+    <p className="rounded-md bg-surface-muted py-6 text-center text-xs text-muted-foreground">
+      {children}
+    </p>
+  );
+}
+
 // ----- SLA-at-risk widget -------------------------------------------------
 
-function SLAAtRiskCard({ rows }: { rows: SLAAtRiskRow[] }) {
+function SLAAtRiskPanel({ rows }: { rows: SLAAtRiskRow[] }) {
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="flex items-center gap-2">
-          <Clock className="h-4 w-4 text-warning" />
-          SLA at risk
-        </CardTitle>
-        <p className="text-xs text-muted-foreground">
-          Deadline within 4 hours, not yet resolved
-        </p>
-      </CardHeader>
-      <CardContent className="pt-0">
-        {rows.length === 0 ? (
-          <p className="rounded-md bg-surface-muted py-6 text-center text-xs text-muted-foreground">
-            All clear — no tickets nearing SLA.
-          </p>
-        ) : (
-          <ul className="divide-y divide-border">
+    <Panel
+      title="SLA at risk"
+      subtitle="Deadline within 4h, unresolved"
+      icon={<Clock className="h-3.5 w-3.5 text-warning" />}
+    >
+      {rows.length === 0 ? (
+        <EmptyRow>All clear — no tickets nearing SLA.</EmptyRow>
+      ) : (
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-border">
+              <th className={TH}>Ticket</th>
+              <th className={TH}>Category</th>
+              <th className={cn(TH, "text-right")}>Left</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border">
             {rows.map((r) => (
-              <li key={r.id} className="py-2.5 text-xs">
-                <div className="flex items-center justify-between">
+              <tr key={r.id} className="hover:bg-surface-muted">
+                <td className={TD}>
                   <Link
                     href={`/tickets/${r.id}`}
                     className="font-mono text-primary hover:underline"
                   >
                     {r.ticket_no}
                   </Link>
+                  {r.severity ? (
+                    <span className="ml-1.5 font-mono text-2xs text-muted-foreground">
+                      {r.severity}
+                    </span>
+                  ) : null}
+                </td>
+                <td className={cn(TD, "max-w-0 truncate pr-2 text-muted-foreground")}>
+                  {r.category_label ?? r.category ?? "—"}
+                </td>
+                <td className={cn(TD, "text-right")}>
                   <span
                     className={cn(
-                      "rounded-sm px-1.5 py-0.5 font-mono text-2xs uppercase tracking-wide",
+                      "rounded-sm px-1.5 py-0.5 font-mono text-2xs tabular-nums",
                       r.minutes_left <= 60
                         ? "bg-brand-soft text-destructive"
                         : "bg-warning-soft text-warning",
@@ -317,19 +378,13 @@ function SLAAtRiskCard({ rows }: { rows: SLAAtRiskRow[] }) {
                   >
                     {formatMinutes(r.minutes_left)}
                   </span>
-                </div>
-                <div className="mt-0.5 flex items-center justify-between text-muted-foreground">
-                  <span className="truncate">
-                    {r.category_label ?? r.category ?? "—"}
-                  </span>
-                  <span className="font-mono">{r.severity ?? "—"}</span>
-                </div>
-              </li>
+                </td>
+              </tr>
             ))}
-          </ul>
-        )}
-      </CardContent>
-    </Card>
+          </tbody>
+        </table>
+      )}
+    </Panel>
   );
 }
 
@@ -348,108 +403,100 @@ function formatMinutes(m: number): string {
 
 // ----- P0 incidents widget ------------------------------------------------
 
-function P0IncidentsCard({ rows }: { rows: P0IncidentRow[] }) {
+function P0IncidentsPanel({ rows }: { rows: P0IncidentRow[] }) {
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="flex items-center gap-2">
-          <ShieldAlert className="h-4 w-4 text-destructive" />
-          Active surge incidents
-        </CardTitle>
-        <p className="text-xs text-muted-foreground">Open or investigating, highest severity first</p>
-      </CardHeader>
-      <CardContent className="pt-0">
-        {rows.length === 0 ? (
-          <p className="rounded-md bg-surface-muted py-6 text-center text-xs text-muted-foreground">
-            No active surge incidents.
-          </p>
-        ) : (
-          <ul className="divide-y divide-border">
+    <Panel
+      title="Active surge incidents"
+      subtitle="Open or investigating, worst first"
+      icon={<ShieldAlert className="h-3.5 w-3.5 text-destructive" />}
+    >
+      {rows.length === 0 ? (
+        <EmptyRow>No active surge incidents.</EmptyRow>
+      ) : (
+        <table className="w-full text-xs">
+          <thead>
+            <tr className="border-b border-border">
+              <th className={TH}>Incident</th>
+              <th className={TH}>Scope</th>
+              <th className={cn(TH, "text-right")}>Cust.</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-border">
             {rows.map((r) => (
-              <li key={r.id} className="py-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-foreground">
-                    INC-{r.id.slice(0, 6)}
-                  </span>
-                  <Badge variant={severityToVariant(r.severity)}>
+              <tr key={r.id} className="hover:bg-surface-muted">
+                <td className={TD}>
+                  <span className="font-mono text-foreground">INC-{r.id.slice(0, 6)}</span>
+                  <Badge variant={severityToVariant(r.severity)} className="ml-1.5">
                     {r.severity}
                   </Badge>
-                </div>
-                <div className="mt-0.5 flex items-center justify-between text-muted-foreground">
-                  <span className="truncate">
-                    {(r.affected_category ?? r.affected_product ?? "—") + " · " +
-                      (r.geo_city ?? "—")}
+                </td>
+                <td className={cn(TD, "max-w-0 truncate pr-2 text-muted-foreground")}>
+                  {(r.affected_category ?? r.affected_product ?? "—") +
+                    " · " +
+                    (r.geo_city ?? "—")}
+                </td>
+                <td className={cn(TD, "text-right tabular-nums")}>
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="h-3 w-3 text-muted-foreground" />
+                    {r.affected_customer_count}
                   </span>
-                  <span className="flex items-center gap-1">
-                    <Users className="h-3 w-3" />
-                    <span className="tabular-nums">
-                      {r.affected_customer_count}
-                    </span>
-                  </span>
-                </div>
-              </li>
+                </td>
+              </tr>
             ))}
-          </ul>
-        )}
-      </CardContent>
-    </Card>
+          </tbody>
+        </table>
+      )}
+    </Panel>
   );
 }
 
 // ----- Activity feed ------------------------------------------------------
 
-function ActivityFeedCard({ rows }: { rows: ActivityRow[] }) {
+function ActivityFeedPanel({ rows }: { rows: ActivityRow[] }) {
   return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 text-muted-foreground" />
-          Recent activity
-        </CardTitle>
-        <p className="text-xs text-muted-foreground">
-          Last 20 audit-chained events
-        </p>
-      </CardHeader>
-      <CardContent className="pt-0">
-        {rows.length === 0 ? (
-          <p className="rounded-md bg-surface-muted py-6 text-center text-xs text-muted-foreground">
-            No audit events yet.
-          </p>
-        ) : (
-          <ul className="divide-y divide-border">
-            {rows.map((r) => (
-              <li key={r.id} className="flex items-center justify-between gap-4 py-2 text-xs">
-                <div className="flex min-w-0 items-center gap-3">
-                  <Badge variant="muted" className="shrink-0">
-                    {r.actor_type}
-                  </Badge>
-                  <span className="truncate font-mono text-foreground">
-                    {r.action}
-                  </span>
-                  {r.ticket_no ? (
-                    <Link
-                      href={`/tickets/${r.ticket_id}`}
-                      className="font-mono text-primary hover:underline"
-                    >
-                      {r.ticket_no}
-                    </Link>
-                  ) : (
-                    <span className="text-muted-foreground/40">—</span>
-                  )}
-                  {r.reason ? (
-                    <span className="truncate text-muted-foreground">
-                      {r.reason}
-                    </span>
-                  ) : null}
-                </div>
-                <time className="shrink-0 tabular-nums text-muted-foreground">
-                  {new Date(r.at).toLocaleTimeString()}
-                </time>
-              </li>
-            ))}
-          </ul>
-        )}
-      </CardContent>
-    </Card>
+    <Panel
+      title="Recent activity"
+      subtitle="Last 20 audit-chained events"
+      icon={<Activity className="h-3.5 w-3.5 text-muted-foreground" />}
+      contentClassName="p-0"
+    >
+      {rows.length === 0 ? (
+        <div className="p-4">
+          <EmptyRow>No audit events yet.</EmptyRow>
+        </div>
+      ) : (
+        <ul className="divide-y divide-border">
+          {rows.map((r) => (
+            <li
+              key={r.id}
+              className="flex items-center justify-between gap-4 px-4 py-2 text-xs hover:bg-surface-muted"
+            >
+              <div className="flex min-w-0 items-center gap-3">
+                <Badge variant="muted" className="shrink-0">
+                  {r.actor_type}
+                </Badge>
+                <span className="truncate font-mono text-foreground">{r.action}</span>
+                {r.ticket_no ? (
+                  <Link
+                    href={`/tickets/${r.ticket_id}`}
+                    className="font-mono text-primary hover:underline"
+                  >
+                    {r.ticket_no}
+                  </Link>
+                ) : (
+                  <span className="text-muted-foreground/40">—</span>
+                )}
+                {r.reason ? (
+                  <span className="truncate text-muted-foreground">{r.reason}</span>
+                ) : null}
+              </div>
+              <time className="shrink-0 tabular-nums text-muted-foreground">
+                {new Date(r.at).toLocaleTimeString()}
+              </time>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Panel>
   );
 }

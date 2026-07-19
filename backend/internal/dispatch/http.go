@@ -87,6 +87,10 @@ func NewHTTPHandler(svc *Service) http.HandlerFunc {
 			// is a successful API call about a failed delivery. Gateway
 			// surfaces the error_code to the user.
 			status = http.StatusOK
+		} else if res.Status == "blocked" {
+			// Nothing was sent — a 4-eyes co-sign is pending. 409 so the
+			// caller (incident bulk-resolve / gateway) treats it as not-resolved.
+			status = http.StatusConflict
 		}
 		httpx.WriteJSON(w, status, HITLResponse{
 			OutboundMessageID: res.OutboundMessageID.String(),

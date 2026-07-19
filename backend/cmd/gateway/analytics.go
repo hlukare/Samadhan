@@ -43,8 +43,10 @@ type heatmapResponse struct {
 func handleHeatmap(pool *pgxpool.Pool) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
+		f := parseFilters(r)
 
 		// city × category cells
+		cellsFilterSQL, cellsFargs := f.whereSQL(1)
 		cellRows, err := pool.Query(ctx, `
 			SELECT COALESCE(t.geo_city, c.home_city) AS city,
 			       t.category,
@@ -55,9 +57,10 @@ func handleHeatmap(pool *pgxpool.Pool) http.HandlerFunc {
 			 WHERE t.deleted_at IS NULL
 			   AND t.parent_ticket_id IS NULL
 			   AND t.status <> 'merged'
+			   AND t.kind = 'complaint'   -- design §4: exclude requests (queries) from the complaint heatmap
 			   AND t.category IS NOT NULL
-			   AND COALESCE(t.geo_city, c.home_city) IS NOT NULL
-			 GROUP BY 1, 2`)
+			   AND COALESCE(t.geo_city, c.home_city) IS NOT NULL`+cellsFilterSQL+`
+			 GROUP BY 1, 2`, cellsFargs...)
 		if err != nil {
 			log.FromContext(ctx).Error().Err(err).Msg("heatmap cells")
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
@@ -78,29 +81,33 @@ func handleHeatmap(pool *pgxpool.Pool) http.HandlerFunc {
 		cellRows.Close()
 
 		// city totals + at-risk + active incident
+		// Inside the CTE the ticket alias is `t` so the shared filter lens (which
+		// references `t.`) composes; the CTE itself is named `tc`.
+		cityFilterSQL, cityFargs := f.whereSQL(1)
 		cityRows, err := pool.Query(ctx, `
-			WITH t AS (
-			  SELECT COALESCE(tk.geo_city, c.home_city) AS city,
-			         tk.status,
-			         tk.sla_resolution_deadline
-			    FROM tickets tk
-			    JOIN customers c ON c.id = tk.customer_id
-			   WHERE tk.deleted_at IS NULL
-			     AND tk.parent_ticket_id IS NULL
-			     AND tk.status <> 'merged'
-			     AND COALESCE(tk.geo_city, c.home_city) IS NOT NULL
+			WITH tc AS (
+			  SELECT COALESCE(t.geo_city, c.home_city) AS city,
+			         t.status,
+			         t.sla_resolution_deadline
+			    FROM tickets t
+			    JOIN customers c ON c.id = t.customer_id
+			   WHERE t.deleted_at IS NULL
+			     AND t.parent_ticket_id IS NULL
+			     AND t.status <> 'merged'
+			     AND t.kind = 'complaint'
+			     AND COALESCE(t.geo_city, c.home_city) IS NOT NULL`+cityFilterSQL+`
 			)
-			SELECT t.city,
+			SELECT tc.city,
 			       count(*) AS total,
-			       count(*) FILTER (WHERE t.status NOT IN ('resolved','closed','withdrawn','rejected')) AS open_n,
-			       count(*) FILTER (WHERE t.status NOT IN ('resolved','closed','withdrawn','rejected')
-			                          AND t.sla_resolution_deadline IS NOT NULL
-			                          AND t.sla_resolution_deadline < NOW() + INTERVAL '4 hours') AS at_risk,
+			       count(*) FILTER (WHERE tc.status NOT IN ('resolved','closed','withdrawn','rejected')) AS open_n,
+			       count(*) FILTER (WHERE tc.status NOT IN ('resolved','closed','withdrawn','rejected')
+			                          AND tc.sla_resolution_deadline IS NOT NULL
+			                          AND tc.sla_resolution_deadline < NOW() + INTERVAL '4 hours') AS at_risk,
 			       EXISTS (SELECT 1 FROM incidents i
-			                WHERE i.geo_city = t.city AND i.status IN ('open','investigating')) AS has_incident
-			  FROM t
-			 GROUP BY t.city
-			 ORDER BY total DESC`)
+			                WHERE i.geo_city = tc.city AND i.status IN ('open','investigating')) AS has_incident
+			  FROM tc
+			 GROUP BY tc.city
+			 ORDER BY total DESC`, cityFargs...)
 		if err != nil {
 			log.FromContext(ctx).Error().Err(err).Msg("heatmap cities")
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")
@@ -119,15 +126,17 @@ func handleHeatmap(pool *pgxpool.Pool) http.HandlerFunc {
 		cityRows.Close()
 
 		// last-24h hourly volume (overall)
+		hourFilterSQL, hourFargs := f.whereSQL(1)
 		hourRows, err := pool.Query(ctx, `
-			SELECT to_char(date_trunc('hour', opened_at), 'HH24:00') AS hr,
+			SELECT to_char(date_trunc('hour', t.opened_at), 'HH24:00') AS hr,
 			       count(*) AS n
-			  FROM tickets
-			 WHERE deleted_at IS NULL
-			   AND parent_ticket_id IS NULL
-			   AND status <> 'merged'
-			   AND opened_at > NOW() - INTERVAL '24 hours'
-			 GROUP BY 1 ORDER BY 1`)
+			  FROM tickets t
+			 WHERE t.deleted_at IS NULL
+			   AND t.parent_ticket_id IS NULL
+			   AND t.status <> 'merged'
+			   AND t.kind = 'complaint'
+			   AND t.opened_at > NOW() - INTERVAL '24 hours'`+hourFilterSQL+`
+			 GROUP BY 1 ORDER BY 1`, hourFargs...)
 		if err != nil {
 			log.FromContext(ctx).Error().Err(err).Msg("heatmap hourly")
 			httpx.WriteError(w, http.StatusInternalServerError, "internal", "")

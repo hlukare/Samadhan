@@ -27,6 +27,14 @@ import (
 // user_id UUID for HITL sends, or the literal "system" for auto-sends.
 // Recipient is optional — when empty the dispatcher resolves it from the
 // customer's identity matching the draft's channel.
+// nonResolvingReply lists the system auto-send model_names that must NOT resolve
+// the ticket: the lodgement ack and the Slice-3 auth prompts (mid-conversation).
+var nonResolvingReply = map[string]bool{
+	"system-ack":  true,
+	"system-otp":  true,
+	"system-auth": true,
+}
+
 type Request struct {
 	DraftID   uuid.UUID
 	SentBy    string // user UUID or "system"
@@ -84,6 +92,30 @@ func (s *Service) Dispatch(ctx context.Context, req Request) (Result, error) {
 			return Result{}, ErrDraftNotFound
 		}
 		return Result{}, fmt.Errorf("load draft: %w", err)
+	}
+
+	// Four-eyes gate (Ops Spec §8 maker-checker). A *resolving* send — auto-send
+	// or HITL mark-final — must not commit while a co-sign is pending. The gateway
+	// HTTP handlers pre-check, but the Kafka auto-send consumer and the incident
+	// bulk-resolve fan-out route straight through Dispatch; this is the single
+	// chokepoint they all share, so the guard can no longer be bypassed by path.
+	if req.AutoSent || req.MarkFinal {
+		pending, ferr := hasPendingFourEyes(ctx, s.Pool, draft.TicketID.String())
+		if ferr != nil {
+			return Result{}, fmt.Errorf("four-eyes check: %w", ferr)
+		}
+		if pending {
+			logger.Warn().
+				Str("ticket_id", draft.TicketID.String()).
+				Str("draft_id", draft.ID.String()).
+				Bool("auto_sent", req.AutoSent).
+				Msg("dispatch_blocked four_eyes_pending")
+			return Result{
+				Status:       "blocked",
+				ErrorCode:    "four_eyes_pending",
+				ErrorMessage: "resolving send held: a 4-eyes co-sign is pending on this ticket",
+			}, nil
+		}
 	}
 
 	idemKey := IdempotencyKey(draft.TicketID.String(), draft.ID.String(), draft.Channel)
@@ -165,6 +197,7 @@ func (s *Service) Dispatch(ctx context.Context, req Request) (Result, error) {
 		Subject:   subject,
 		Body:      draft.Body,
 		Language:  draft.Language,
+		ThreadID:  draft.ThreadID,
 	})
 	if sendErr != nil {
 		code := classifyError(sendErr)
@@ -214,6 +247,18 @@ func (s *Service) Dispatch(ctx context.Context, req Request) (Result, error) {
 // translate this to 404; the Kafka consumer logs and commits the offset.
 var ErrDraftNotFound = errors.New("draft not found")
 
+// hasPendingFourEyes reports whether the ticket has an unresolved co-sign
+// request. Mirrors the gateway's pre-check so every resolve path enforces the
+// maker-checker gate, not just the HTTP handlers. ponytail: any pending request
+// blocks a resolving send; we don't match action_type to the specific path.
+func hasPendingFourEyes(ctx context.Context, pool *pgxpool.Pool, ticketID string) (bool, error) {
+	var pending bool
+	err := pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM four_eyes_requests WHERE ticket_id = $1 AND status = 'pending')`,
+		ticketID).Scan(&pending)
+	return pending, err
+}
+
 // persistSent commits a tx that: updates the outbound row, the draft, and
 // the channel_touch; flips the ticket to resolved when (auto-sent OR
 // mark_final); writes a hash-chained audit event. Followed by a Kafka emit.
@@ -234,7 +279,13 @@ func (s *Service) persistSent(
 	if err := markSent(ctx, tx, outboundID, draft, externalID, req.SentBy, req.AutoSent); err != nil {
 		return err
 	}
-	shouldResolve := req.AutoSent || req.MarkFinal
+	// Some auto-sent system replies are NOT resolutions and must not close the
+	// ticket: 'system-ack' (lodgement receipt — resolving would close it the
+	// instant it opens), and the Slice-3 auth prompts 'system-otp' / 'system-auth'
+	// (mid-conversation OTP / last-4 prompts — the ticket stays awaiting_customer
+	// until verified). A real resolution draft (agent reply, deflect, balance
+	// answer) still resolves.
+	shouldResolve := (req.AutoSent || req.MarkFinal) && !nonResolvingReply[draft.ModelName]
 	if shouldResolve {
 		if _, err := tx.Exec(ctx, `
 			UPDATE tickets

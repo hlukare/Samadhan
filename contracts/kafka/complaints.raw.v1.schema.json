@@ -19,7 +19,7 @@
             "channel": {
               "type": "string",
               "description": "Inbound channel. New channels added by minor version bump.",
-              "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm"]
+              "enum": ["whatsapp", "email", "ivr", "rbi_cms", "twitter", "branch", "letter", "internet_banking", "mobile_app", "atm", "telegram"]
             },
             "channel_message_id": {
               "type": "string",
@@ -55,6 +55,10 @@
                 "twitter_handle": {
                   "type": ["string", "null"]
                 },
+                "telegram_id": {
+                  "type": ["string", "null"],
+                  "description": "Telegram chat id (stringified). Stable per user; doubles as the reply destination for sendMessage."
+                },
                 "branch_walk_in_id": {
                   "type": ["string", "null"],
                   "description": "Branch + queue token, for walk-in channel."
@@ -70,6 +74,7 @@
                 { "required": ["vpa"] },
                 { "required": ["account_number"] },
                 { "required": ["twitter_handle"] },
+                { "required": ["telegram_id"] },
                 { "required": ["branch_walk_in_id"] }
               ],
               "additionalProperties": false

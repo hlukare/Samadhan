@@ -36,7 +36,7 @@ export function TopBar({
     .join("") || "?";
 
   return (
-    <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/70 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/60 sm:px-6">
+    <header className="sticky top-0 z-30 flex h-14 items-center gap-3 border-b border-border bg-background/70 px-4 backdrop-blur supports-[backdrop-filter]:bg-background/60 sm:px-6 print:hidden">
       <button
         type="button"
         onClick={onMobileOpen}
@@ -79,7 +79,7 @@ export function TopBar({
               <span className="truncate">{email}</span>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => signOut({ callbackUrl: "/login" })}>
+            <DropdownMenuItem onClick={() => signOut({ callbackUrl: "/api/auth/federated-logout" })}>
               <LogOut />
               <span>Sign out</span>
             </DropdownMenuItem>

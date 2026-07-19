@@ -2,18 +2,15 @@
 
 import { useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { Loader2, NotebookPen, Send, ShieldCheck, StickyNote } from "lucide-react";
+import { Loader2, ShieldCheck, StickyNote } from "lucide-react";
 import { toast } from "sonner";
 
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
 import type { TicketDetail } from "@/lib/api";
 
 import {
   addNoteWithToast,
-  changeStatusWithToast,
   requestFourEyesWithToast,
-  sendManualReplyWithToast,
 } from "./actions";
 
 const FOUR_EYES_ACTIONS = [
@@ -24,28 +21,124 @@ const FOUR_EYES_ACTIONS = [
   { value: "class_b_auto_send_borderline", label: "Borderline auto-send" },
 ];
 
-const STATUSES = [
-  "triaged",
-  "assigned",
-  "in_review",
-  "awaiting_customer",
-  "awaiting_third_party",
-  "escalated",
-  "resolved",
-  "closed",
-];
-
-// The manual agent workspace: change status, compose/edit a reply, and add
-// internal notes. All three were missing — an agent could previously only
-// send the AI draft verbatim with no way to edit, comment, or hand-manage
-// the ticket.
+// The manual agent workspace: the compensation calculator, 4-eyes requests, and
+// internal notes. Status change lives in the right-rail control panel
+// (StatusControl); the reply surface lives in the Conversation tab.
 export function TicketWorkspace({ ticket }: { ticket: TicketDetail }) {
   return (
     <div className="space-y-4">
-      <StatusControl ticket={ticket} />
-      <ReplyComposer ticket={ticket} />
+      {ticket.four_eyes_pending ? (
+        <div className="flex items-start gap-2 rounded-md border border-warning/40 bg-warning-soft px-3 py-2 text-xs text-warning">
+          <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+          <span>
+            Awaiting 4-eyes co-sign
+            {ticket.four_eyes_pending_action
+              ? ` for "${ticket.four_eyes_pending_action.replace(/_/g, " ")}"`
+              : ""}
+            . Resolving or marking a reply final is blocked until a
+            supervisor approves or denies the request.
+          </span>
+        </div>
+      ) : null}
+      <CompensationCalculator ticket={ticket} />
       <FourEyesRequestCard ticket={ticket} />
       <NotesPanel ticket={ticket} />
+    </div>
+  );
+}
+
+// Compensation calculator (RB-IOS / RBI TAT framework). ponytail: pure
+// client-side calc that records the breakdown as an audited internal note —
+// no money movement, no structured compensation record (MVP). Upgrade path:
+// a backend endpoint writing an ops_action + initiating the actual refund.
+function CompensationCalculator({ ticket }: { ticket: TicketDetail }) {
+  const router = useRouter();
+  const [amount, setAmount] = useState("");
+  const [days, setDays] = useState("");
+  const [harassment, setHarassment] = useState("");
+  const [pending, startTransition] = useTransition();
+
+  const refund = Math.min(Number(amount) || 0, 2_000_000); // ₹20L actual-loss ceiling
+  const penalty = (Number(days) || 0) * 100; // RBI ₹100/day delay
+  const harass = Math.min(Number(harassment) || 0, 100_000); // ₹1L time/harassment ceiling
+  const total = refund + penalty + harass;
+  const inr = (n: number) => `₹${n.toLocaleString("en-IN")}`;
+
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="text-sm">Compensation calculator</CardTitle>
+        <p className="mt-0.5 text-2xs text-muted-foreground">
+          Refund + ₹100/day delay penalty, capped at ₹20L actual loss and ₹1L
+          for time/harassment (RB-IOS award ceilings).
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-2 pt-0">
+        <div className="flex flex-wrap gap-2">
+          <input
+            type="number"
+            value={amount}
+            onChange={(e) => setAmount(e.target.value)}
+            placeholder="Disputed amount ₹"
+            className="w-36 rounded-md border border-input bg-background px-2 py-1 text-xs"
+          />
+          <input
+            type="number"
+            value={days}
+            onChange={(e) => setDays(e.target.value)}
+            placeholder="Days delayed"
+            className="w-28 rounded-md border border-input bg-background px-2 py-1 text-xs"
+          />
+          <input
+            type="number"
+            value={harassment}
+            onChange={(e) => setHarassment(e.target.value)}
+            placeholder="Harassment ₹ (opt)"
+            className="w-36 rounded-md border border-input bg-background px-2 py-1 text-xs"
+          />
+        </div>
+        <div className="rounded-md bg-surface-muted/60 p-2 text-xs">
+          <Row label="Refund (≤ ₹20L)" value={inr(refund)} />
+          <Row label="Delay penalty (₹100/day)" value={inr(penalty)} />
+          <Row label="Harassment (≤ ₹1L)" value={inr(harass)} />
+          <div className="mt-1 flex justify-between border-t border-border pt-1 font-medium text-foreground">
+            <span>Total compensation</span>
+            <span className="font-mono">{inr(total)}</span>
+          </div>
+        </div>
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={pending || total <= 0}
+            onClick={() =>
+              startTransition(async () => {
+                const note =
+                  `Compensation computed (RBI): refund ${inr(refund)} + delay penalty ${inr(penalty)} ` +
+                  `(${Number(days) || 0} days × ₹100) + harassment ${inr(harass)} = total ${inr(total)}.`;
+                const res = await addNoteWithToast(ticket.id, note);
+                if (res.ok) {
+                  toast.success("Compensation recorded as internal note");
+                  router.refresh();
+                } else {
+                  toast.error(res.message);
+                }
+              })
+            }
+            className="inline-flex items-center gap-1.5 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium hover:bg-surface-muted disabled:opacity-60"
+          >
+            Record as internal note
+          </button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
+function Row({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex justify-between">
+      <span className="text-muted-foreground">{label}</span>
+      <span className="font-mono">{value}</span>
     </div>
   );
 }
@@ -123,136 +216,6 @@ function FourEyesRequestCard({ ticket }: { ticket: TicketDetail }) {
           >
             {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className="h-3.5 w-3.5" />}
             Request approval
-          </button>
-        </div>
-      </CardContent>
-    </Card>
-  );
-}
-
-function StatusControl({ ticket }: { ticket: TicketDetail }) {
-  const router = useRouter();
-  const [pending, startTransition] = useTransition();
-  const [target, setTarget] = useState("");
-
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <CardTitle className="text-sm">Status</CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-wrap items-center gap-2 pt-0">
-        <span className="rounded-md bg-surface-muted px-2 py-1 text-xs font-medium capitalize">
-          {ticket.status.replace(/_/g, " ")}
-        </span>
-        <span className="text-muted-foreground">→</span>
-        <select
-          value={target}
-          onChange={(e) => setTarget(e.target.value)}
-          className="rounded-md border border-input bg-background px-2 py-1 text-xs"
-        >
-          <option value="">Change to…</option>
-          {STATUSES.filter((s) => s !== ticket.status).map((s) => (
-            <option key={s} value={s}>
-              {s.replace(/_/g, " ")}
-            </option>
-          ))}
-        </select>
-        <button
-          type="button"
-          disabled={!target || pending}
-          onClick={() =>
-            startTransition(async () => {
-              const res = await changeStatusWithToast(ticket.id, target);
-              if (res.ok) {
-                toast.success(res.message);
-                setTarget("");
-                router.refresh();
-              } else {
-                toast.error(res.message);
-              }
-            })
-          }
-          className="inline-flex items-center gap-1.5 rounded-md border border-input bg-background px-2.5 py-1 text-xs font-medium hover:bg-surface-muted disabled:opacity-60"
-        >
-          {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <NotebookPen className="h-3.5 w-3.5" />}
-          Apply
-        </button>
-      </CardContent>
-    </Card>
-  );
-}
-
-function ReplyComposer({ ticket }: { ticket: TicketDetail }) {
-  const router = useRouter();
-  const draft = ticket.latest_draft;
-  const [body, setBody] = useState(draft?.body ?? "");
-  const [markFinal, setMarkFinal] = useState(true);
-  const [pending, startTransition] = useTransition();
-
-  const editedFromDraft = Boolean(draft && body.trim() !== (draft.body ?? "").trim());
-
-  return (
-    <Card>
-      <CardHeader className="pb-2">
-        <div className="flex items-center justify-between gap-2">
-          <CardTitle className="text-sm">Reply to customer</CardTitle>
-          {draft ? (
-            <button
-              type="button"
-              onClick={() => setBody(draft.body ?? "")}
-              className="text-2xs text-primary hover:underline"
-            >
-              Reset to AI draft
-            </button>
-          ) : null}
-        </div>
-        <p className="mt-0.5 text-2xs text-muted-foreground">
-          {draft
-            ? `Prefilled from the AI draft (${draft.channel} · ${draft.language}). Edit freely or write your own.`
-            : "Write a reply. It will be sent on the customer's channel."}
-        </p>
-      </CardHeader>
-      <CardContent className="space-y-3 pt-0">
-        <textarea
-          value={body}
-          onChange={(e) => setBody(e.target.value)}
-          rows={6}
-          placeholder="Type your reply to the customer…"
-          className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
-        />
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <label className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-            <input
-              type="checkbox"
-              checked={markFinal}
-              onChange={(e) => setMarkFinal(e.target.checked)}
-              className="h-3.5 w-3.5"
-            />
-            Mark final (resolve ticket on send)
-          </label>
-          <button
-            type="button"
-            disabled={!body.trim() || pending}
-            onClick={() =>
-              startTransition(async () => {
-                const res = await sendManualReplyWithToast(ticket.id, body, {
-                  markFinal,
-                  baseDraftID: editedFromDraft && draft ? draft.id : undefined,
-                });
-                if (res.ok) {
-                  toast.success(res.message);
-                  router.refresh();
-                } else {
-                  toast.error(res.message);
-                }
-              })
-            }
-            className={cn(
-              "inline-flex items-center gap-2 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90 disabled:opacity-60",
-            )}
-          >
-            {pending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-            {editedFromDraft ? "Send edited reply" : "Send reply"}
           </button>
         </div>
       </CardContent>

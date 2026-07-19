@@ -134,6 +134,16 @@ func main() {
 		}
 	}()
 
+	// Optional IMAP poller: feeds the same publishEmail path from a real
+	// mailbox, so the email round-trip works without a public webhook URL.
+	if icfg := imapConfigFromEnv(os.Getenv); icfg.host != "" {
+		publish := func(wh *emailWebhook) error {
+			return publishEmail(ctx, pool, producer, store, scanner, atCfg, wh, uuid.NewString(), &logger)
+		}
+		go runIMAPPoller(ctx, icfg, publish, &logger)
+		logger.Info().Str("imap_host", icfg.host).Dur("interval", icfg.interval).Msg("IMAP poller enabled")
+	}
+
 	<-ctx.Done()
 	logger.Info().Msg("shutdown signal received")
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
@@ -440,30 +450,33 @@ func sanitisedEmailForShadow(p *emailWebhook) map[string]any {
 	}
 }
 
-// emailThreadID returns the channel-thread handle for Ops Spec §3 Rule 2.
+// emailThreadID returns the stable conversation handle (Ops Spec §3 Rule 2):
+// the conversation ROOT, normalised (no angle brackets).
 //
-// Strategy: pick the conversation root.
-//   - If In-Reply-To is set, this is a reply — use the parent's Message-Id
-//     (the In-Reply-To value), so the parent ticket already stamped with
-//     that same root id matches on Rule 2.
-//   - Else if References is set, the last token is the most recent ancestor
-//     (RFC 5322 conventions); use it for the same reason.
-//   - Else this is the first email in a thread — use ITS OWN Message-Id, so
-//     a future reply whose In-Reply-To points here can Rule-2 match.
+// References is ordered oldest→newest, so its first token is the original
+// message every reply descends from — stable across every round-trip. We use
+// that, NOT In-Reply-To: In-Reply-To points at the immediate parent, which on a
+// reply-to-our-reply is one of OUR own outbound ids (`…@samadhan.in`) that no
+// ticket is keyed on, so it would never match the original ticket. Fallbacks: a
+// lone In-Reply-To if it isn't ours, else the message's own id (a first mail).
 //
 // Returns "" only if the webhook has no Message-Id at all (validateEmail
 // guarantees one), so in practice every ticket gets a non-empty handle.
 func emailThreadID(p *emailWebhook) string {
-	if v := strings.TrimSpace(p.InReplyTo); v != "" {
+	if tokens := strings.Fields(p.References); len(tokens) > 0 {
+		return normalizeMsgID(tokens[0])
+	}
+	if v := normalizeMsgID(p.InReplyTo); v != "" && !strings.HasSuffix(v, "@samadhan.in") {
 		return v
 	}
-	refs := strings.TrimSpace(p.References)
-	if refs != "" {
-		if tokens := strings.Fields(refs); len(tokens) > 0 {
-			return tokens[len(tokens)-1]
-		}
-	}
-	return strings.TrimSpace(p.MessageID)
+	return normalizeMsgID(p.MessageID)
+}
+
+// normalizeMsgID trims whitespace and the surrounding RFC 5322 angle brackets so
+// a handle compares equal regardless of how each channel/provider quotes it
+// (the IMAP envelope strips them; raw References headers keep them).
+func normalizeMsgID(s string) string {
+	return strings.Trim(strings.TrimSpace(s), "<>")
 }
 
 func composeBody(p *emailWebhook) string {

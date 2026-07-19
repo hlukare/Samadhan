@@ -47,6 +47,11 @@ CHANNEL_CLOSE: dict[str, str] = {
         "Reply submitted via the RBI Complaint Management System under "
         "the RBI Integrated Ombudsman Scheme 2021."
     ),
+    "telegram": (
+        "—\nUnion Bank of India · Customer Support\n"
+        "This message and the linked complaint trail are auditable under "
+        "RBI regulations."
+    ),
 }
 
 
@@ -58,6 +63,7 @@ CHANNEL_MAX_CHARS: dict[str, int] = {
     "email": 0,
     "twitter_dm": 1000,
     "rbi_cms": 0,
+    "telegram": 4096,  # Telegram sendMessage hard limit
 }
 
 

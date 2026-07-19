@@ -1,15 +1,42 @@
-import { fetchTickets, type TicketRow } from "@/lib/api";
+import { fetchTickets, type TicketListResponse, type TicketQuery } from "@/lib/api";
 
 import { TicketQueueClient } from "./TicketQueueClient";
 
 export const dynamic = "force-dynamic";
 
-export default async function TicketsPage() {
-  let tickets: TicketRow[] = [];
+// Server-side filter + sort + pagination: the URL is the single source of
+// truth. Every filter/sort/page control navigates (?page=…&status=… etc.),
+// the server re-queries the gateway, and the client just renders the result.
+function parseQuery(
+  sp: Record<string, string | string[] | undefined>,
+): TicketQuery {
+  const one = (k: string) => (Array.isArray(sp[k]) ? sp[k]?.[0] : sp[k]) || undefined;
+  const page = Number(one("page"));
+  return {
+    page: Number.isFinite(page) && page > 1 ? page : undefined,
+    sort: one("sort"),
+    dir: one("dir") === "asc" ? "asc" : one("dir") === "desc" ? "desc" : undefined,
+    status: one("status"),
+    class: one("class"),
+    severity: one("severity"),
+    queue_scope: one("queue_scope"),
+    customer_id: one("customer_id"),
+    rbi: one("rbi") === "true" || undefined,
+    incident: one("incident") === "true" || undefined,
+    search: one("search"),
+  };
+}
+
+export default async function TicketsPage({
+  searchParams,
+}: {
+  searchParams: Record<string, string | string[] | undefined>;
+}) {
+  const query = parseQuery(searchParams);
+  let data: TicketListResponse | null = null;
   let error: string | null = null;
   try {
-    const data = await fetchTickets();
-    tickets = data.tickets;
+    data = await fetchTickets(query);
   } catch (e) {
     error = (e as Error).message;
   }
@@ -22,7 +49,7 @@ export default async function TicketsPage() {
             Ticket queue
           </h1>
           <p className="text-sm text-muted-foreground">
-            Up to 50 most recent · Class A auto-resolvable · B ops action · C HITL.
+            Class A auto-resolvable · B ops action · C HITL.
           </p>
         </div>
       </header>
@@ -33,7 +60,13 @@ export default async function TicketsPage() {
           <p className="mt-1 font-mono text-xs">{error}</p>
         </div>
       ) : (
-        <TicketQueueClient tickets={tickets} />
+        <TicketQueueClient
+          tickets={data!.tickets}
+          total={data!.total}
+          page={data!.page}
+          pageSize={data!.page_size}
+          query={query}
+        />
       )}
     </div>
   );

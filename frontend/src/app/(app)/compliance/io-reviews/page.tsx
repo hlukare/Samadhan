@@ -11,6 +11,8 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+import { IODecisionControl } from "./IODecisionControl";
+
 export const dynamic = "force-dynamic";
 
 type SearchParams = Promise<{ decision?: string }>;
@@ -132,6 +134,7 @@ function ReviewTable({ rows }: { rows: IOReviewQueueRow[] }) {
             <th className="px-5 py-2.5">Requested</th>
             <th className="px-5 py-2.5">Decided</th>
             <th className="px-5 py-2.5">Customer notified</th>
+            <th className="px-5 py-2.5">Action</th>
           </tr>
         </thead>
         <tbody className="divide-y divide-border text-sm">
@@ -164,6 +167,13 @@ function ReviewTable({ rows }: { rows: IOReviewQueueRow[] }) {
                 {r.customer_notified_at
                   ? new Date(r.customer_notified_at).toLocaleString()
                   : "—"}
+              </td>
+              <td className="px-5 py-2.5">
+                {!r.decision || r.decision === "pending" ? (
+                  <IODecisionControl reviewID={r.id} />
+                ) : (
+                  <span className="text-2xs text-muted-foreground">decided</span>
+                )}
               </td>
             </tr>
           ))}

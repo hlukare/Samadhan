@@ -1,0 +1,11 @@
+DROP INDEX IF EXISTS uq_auth_challenge_live;
+CREATE UNIQUE INDEX uq_auth_challenge_live ON auth_challenges(ticket_id) WHERE status = 'pending';
+ALTER TABLE auth_challenges ALTER COLUMN ticket_id SET NOT NULL;
+ALTER TABLE auth_challenges DROP COLUMN IF EXISTS conversation_id;
+ALTER TABLE channel_touches ALTER COLUMN ticket_id SET NOT NULL;
+ALTER TABLE channel_touches DROP COLUMN IF EXISTS conversation_id;
+ALTER TABLE tickets DROP COLUMN IF EXISTS conversation_id;
+ALTER TABLE tickets DROP CONSTRAINT IF EXISTS tickets_kind_check;
+ALTER TABLE tickets ADD  CONSTRAINT tickets_kind_check CHECK (kind IN ('complaint','request'));
+DROP TRIGGER IF EXISTS trg_conversations_updated_at ON conversations;
+DROP TABLE IF EXISTS conversations;

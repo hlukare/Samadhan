@@ -465,6 +465,7 @@ components:
         - sms
         - twitter_dm
         - ivr_callback
+        - telegram
 
     Severity:
       type: string

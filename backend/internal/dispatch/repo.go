@@ -38,6 +38,15 @@ type Draft struct {
 	AutoSend   bool
 	Sent       bool
 	SentAt     *time.Time
+	// ThreadID is the channel-native conversation handle for the draft's OWN
+	// channel (email: In-Reply-To Message-Id). On a cross-channel-merged ticket
+	// the ticket-level handle belongs to the channel it was first raised on, so
+	// loadDraft prefers the latest inbound touch on the draft's channel — else an
+	// email reply threads under a Telegram chat_id and lands as a new mail thread.
+	ThreadID string
+	// ModelName distinguishes a real resolution draft from the system lodgement
+	// acknowledgement ('system-ack'); the ack auto-sends but must NOT resolve.
+	ModelName string
 }
 
 // outboundRow mirrors the columns of outbound_messages we read back.
@@ -55,14 +64,22 @@ type outboundRow struct {
 func loadDraft(ctx context.Context, pool *pgxpool.Pool, draftID uuid.UUID) (*Draft, error) {
 	d := &Draft{ID: draftID}
 	err := pool.QueryRow(ctx, `
-		SELECT ticket_id, body, subject, language, channel,
-		       confidence, auto_send, sent, sent_at
-		  FROM draft_replies
-		 WHERE id = $1`,
+		SELECT dr.ticket_id, dr.body, dr.subject, dr.language, dr.channel,
+		       dr.confidence, dr.auto_send, dr.sent, dr.sent_at,
+		       COALESCE(
+		         (SELECT ct.external_thread_id FROM channel_touches ct
+		           WHERE ct.ticket_id = dr.ticket_id AND ct.channel = dr.channel
+		             AND ct.direction = 'in' AND ct.external_thread_id IS NOT NULL
+		           ORDER BY ct.received_at DESC LIMIT 1),
+		         t.external_thread_id, ''),
+		       COALESCE(dr.model_name, '')
+		  FROM draft_replies dr
+		  JOIN tickets       t ON t.id = dr.ticket_id
+		 WHERE dr.id = $1`,
 		draftID,
 	).Scan(
 		&d.TicketID, &d.Body, &d.Subject, &d.Language, &d.Channel,
-		&d.Confidence, &d.AutoSend, &d.Sent, &d.SentAt,
+		&d.Confidence, &d.AutoSend, &d.Sent, &d.SentAt, &d.ThreadID, &d.ModelName,
 	)
 	if err != nil {
 		return nil, err
@@ -149,13 +166,15 @@ func markSent(
 		return fmt.Errorf("update draft as sent: %w", err)
 	}
 
-	// Mirror to channel_touches so the Conversation tab on ticket detail
-	// shows the outbound message alongside the inbound one.
+	// Mirror to channel_touches so the Conversation tab on ticket detail shows
+	// the outbound message alongside the inbound one. Carry the ticket's
+	// conversation_id so an agent's HITL resolution reply lands in the same chat
+	// thread (the "an associate is now helping you" handoff).
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO channel_touches (
-		    ticket_id, channel, direction, external_message_id,
+		    ticket_id, conversation_id, channel, direction, external_message_id,
 		    raw_content, language, delivery_status, received_at
-		) VALUES ($1, $2, 'out', $3, $4, $5, 'sent', $6)`,
+		) VALUES ($1, (SELECT conversation_id FROM tickets WHERE id = $1), $2, 'out', $3, $4, $5, 'sent', $6)`,
 		draft.TicketID, draft.Channel, externalMessageID,
 		draft.Body, draft.Language, now,
 	); err != nil {
@@ -208,7 +227,7 @@ func resolveRecipient(
 	case "whatsapp", "sms", "ivr_callback":
 		var v string
 		err := pool.QueryRow(ctx, `
-			SELECT i.value
+			SELECT pgp_sym_decrypt(i.value_enc, current_setting('app.enc_key'))
 			  FROM identities i
 			  JOIN tickets    t ON t.customer_id = i.customer_id
 			 WHERE t.id   = $1
@@ -221,7 +240,7 @@ func resolveRecipient(
 	case "email":
 		var v string
 		err := pool.QueryRow(ctx, `
-			SELECT i.value
+			SELECT pgp_sym_decrypt(i.value_enc, current_setting('app.enc_key'))
 			  FROM identities i
 			  JOIN tickets    t ON t.customer_id = i.customer_id
 			 WHERE t.id   = $1
@@ -231,6 +250,29 @@ func resolveRecipient(
 			draft.TicketID,
 		).Scan(&v)
 		return v, err
+	case "telegram":
+		// chat_id is the only address Telegram's sendMessage accepts. For a
+		// single-channel ticket it's the ticket's external_thread_id
+		// (draft.ThreadID). But on a ticket that dedup merged across channels,
+		// the ticket-level handle may belong to a DIFFERENT channel — so prefer
+		// the most-recent Telegram inbound touch's chat_id, and only fall back
+		// to the ticket handle.
+		var chatID *string
+		if err := pool.QueryRow(ctx, `
+			SELECT external_thread_id
+			  FROM channel_touches
+			 WHERE ticket_id = $1 AND channel = 'telegram'
+			   AND direction = 'in' AND external_thread_id IS NOT NULL
+			 ORDER BY received_at DESC
+			 LIMIT 1`,
+			draft.TicketID,
+		).Scan(&chatID); err == nil && chatID != nil && *chatID != "" {
+			return *chatID, nil
+		}
+		if draft.ThreadID == "" {
+			return "", errors.New("telegram ticket has no chat_id (external_thread_id)")
+		}
+		return draft.ThreadID, nil
 	case "rbi_cms":
 		var v *string
 		err := pool.QueryRow(ctx, `

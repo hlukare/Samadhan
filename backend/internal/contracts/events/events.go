@@ -51,6 +51,7 @@ type Sender struct {
 	VPA            *string `json:"vpa,omitempty"`
 	AccountNumber  *string `json:"account_number,omitempty"`
 	TwitterHandle  *string `json:"twitter_handle,omitempty"`
+	TelegramID     *string `json:"telegram_id,omitempty"`
 	BranchWalkInID *string `json:"branch_walk_in_id,omitempty"`
 	RawDisplayName *string `json:"raw_display_name,omitempty"`
 }
@@ -86,6 +87,7 @@ const (
 	ChannelInternetBanking = "internet_banking"
 	ChannelMobileApp       = "mobile_app"
 	ChannelATM             = "atm"
+	ChannelTelegram        = "telegram"
 )
 
 // ---------------------------------------------------------------------------
@@ -166,6 +168,12 @@ type ComplaintsTriagedPayload struct {
 	DetectedLanguage    string               `json:"detected_language"`
 	ModelFingerprint    ModelFingerprint     `json:"model_fingerprint"`
 	MergeDecision       *MergeDecision       `json:"merge_decision,omitempty"`
+	// CustomerID + IntentVector + IsNewTicket are set by ticket-svc when it
+	// re-emits this event post-materialise (carry-through for the ai-service
+	// indexer; absent on the ai-service-produced complaints.classified).
+	CustomerID   string    `json:"customer_id,omitempty"`
+	IntentVector []float64 `json:"intent_vector,omitempty"`
+	IsNewTicket  bool      `json:"is_new_ticket,omitempty"`
 }
 
 // MergeDecision mirrors complaints.triaged.v1 payload.merge_decision.
@@ -217,6 +225,53 @@ const (
 	ResolutionClassA = "A" // Auto-resolvable
 	ResolutionClassB = "B" // Auto-ack + ops action
 	ResolutionClassC = "C" // Always HITL
+)
+
+// ---------------------------------------------------------------------------
+// complaints.classified.v1
+// ---------------------------------------------------------------------------
+
+const TopicComplaintsClassified = "complaints.classified.v1"
+
+// ComplaintsClassifiedPayload mirrors
+// contracts/kafka/complaints.classified.v1.schema.json. Emitted by ai-service
+// BEFORE a ticket exists (pipeline reorder): it carries the full classification
+// plus the dedup/identity MergeDecision so ticket-svc materialises the right
+// ticket in one step — new, append, or reopen — with no transient row. A nil /
+// "none" MergeDecision means "create a new ticket".
+type ComplaintsClassifiedPayload struct {
+	RawEventID          string               `json:"raw_event_id"`
+	CustomerID          string               `json:"customer_id"`
+	Channel             string               `json:"channel"`
+	ContentText         string               `json:"content_text,omitempty"`
+	ExternalThreadID    string               `json:"external_thread_id,omitempty"`
+	ReceivedAt          time.Time            `json:"received_at"`
+	LanguageHint        *string              `json:"language_hint,omitempty"`
+	RawMetadata         map[string]any       `json:"raw_metadata,omitempty"`
+	Attachments         []Attachment         `json:"attachments,omitempty"`
+	Classification      TriageClassification `json:"classification"`
+	// Kind = "complaint" | "request" (design §4). Empty from older producers →
+	// ticket-svc treats absent as "complaint" (bias-to-complaint default).
+	Kind                string               `json:"kind,omitempty"`
+	RBIReportable       bool                 `json:"rbi_reportable"`
+	RBIReportingReason  *string              `json:"rbi_reporting_reason,omitempty"`
+	RootCauseHypothesis *string              `json:"root_cause_hypothesis,omitempty"`
+	Confidence          float64              `json:"confidence"`
+	Rationale           *string              `json:"rationale,omitempty"`
+	DetectedLanguage    string               `json:"detected_language"`
+	ModelFingerprint    ModelFingerprint     `json:"model_fingerprint"`
+	MergeDecision       *MergeDecision       `json:"merge_decision,omitempty"`
+	// IntentVector carries the ai-service embedding through to ticket-svc's
+	// post-materialise re-emit; ticket-svc passes it on the triaged event for
+	// the indexer (Ops Spec §3 Rule 3). Not consumed by ticket-svc itself.
+	IntentVector []float64 `json:"intent_vector,omitempty"`
+}
+
+// Ticket kind (design §4). Empty/absent → KindComplaint (bias to complaint).
+const (
+	KindComplaint = "complaint"
+	KindRequest   = "request"
+	KindChitchat  = "chitchat"
 )
 
 // ---------------------------------------------------------------------------
@@ -306,6 +361,29 @@ type RepliesRecipient struct {
 	TwitterHandle     *string `json:"twitter_handle,omitempty"`
 	RBICMSComplaintID *string `json:"rbi_cms_complaint_id,omitempty"`
 	PostalAddress     *string `json:"postal_address,omitempty"`
+	TelegramChatID    *string `json:"telegram_chat_id,omitempty"`
+}
+
+// ---------------------------------------------------------------------------
+// conversation.reply.ready.v1  (produced by ticket-svc — ticketless replies)
+// ---------------------------------------------------------------------------
+
+const TopicConversationReplyReady = "conversation.reply.ready.v1"
+
+// ConversationReplyReadyPayload mirrors
+// contracts/kafka/conversation.reply.ready.v1.schema.json. A ticketless reply
+// (chit-chat ack, request deflect, OTP prompt, balance) on a conversation: the
+// dispatcher resolves the recipient from the customer's identities and records
+// the outbound channel_touch on the conversation (no ticket, no draft row).
+type ConversationReplyReadyPayload struct {
+	ConversationID   string  `json:"conversation_id"`
+	CustomerID       string  `json:"customer_id"`
+	Channel          string  `json:"channel"`
+	ExternalThreadID *string `json:"external_thread_id,omitempty"`
+	Subject          *string `json:"subject,omitempty"`
+	Body             string  `json:"body"`
+	Language         string  `json:"language"`
+	Tag              string  `json:"tag"`
 }
 
 // ---------------------------------------------------------------------------

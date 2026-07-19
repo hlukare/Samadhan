@@ -2,6 +2,7 @@ package channels
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -24,6 +25,8 @@ import (
 type Email struct {
 	addr     string // host:port
 	from     string // bank-side From address
+	user     string // SMTP AUTH user; "" = no auth (Mailpit dev path)
+	pass     string // SMTP AUTH password
 	dialer   func(ctx context.Context, network, addr string) (net.Conn, error)
 	dialTime time.Duration
 }
@@ -32,6 +35,8 @@ type Email struct {
 type EmailConfig struct {
 	Addr     string        // SMTP_HOST:SMTP_PORT (e.g. "mailpit:1025")
 	From     string        // From: header; default "complaints@samadhan.in"
+	User     string        // SMTP_USER; when set, Send negotiates STARTTLS + PLAIN auth (e.g. Gmail)
+	Pass     string        // SMTP_PASS
 	DialTime time.Duration // dial timeout; default 5s
 }
 
@@ -46,7 +51,7 @@ func NewEmail(cfg EmailConfig) (*Email, error) {
 	if cfg.DialTime == 0 {
 		cfg.DialTime = 5 * time.Second
 	}
-	e := &Email{addr: cfg.Addr, from: cfg.From, dialTime: cfg.DialTime}
+	e := &Email{addr: cfg.Addr, from: cfg.From, user: cfg.User, pass: cfg.Pass, dialTime: cfg.DialTime}
 	e.dialer = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		d := net.Dialer{Timeout: e.dialTime}
 		return d.DialContext(ctx, network, addr)
@@ -80,6 +85,18 @@ func (e *Email) Send(ctx context.Context, msg Outbound) (Result, error) {
 		"MIME-Version": "1.0",
 		"Content-Type": "text/plain; charset=UTF-8",
 	}
+	// Thread the reply under the original complaint so it lands in the same
+	// mail conversation (Ops Spec §3 Rule 2). ThreadID is the email's
+	// external_thread_id, which for a first complaint is the original
+	// Message-Id; ensure it's angle-bracketed as RFC 5322 requires.
+	if msg.ThreadID != "" {
+		ref := msg.ThreadID
+		if !strings.HasPrefix(ref, "<") {
+			ref = "<" + ref + ">"
+		}
+		headers["In-Reply-To"] = ref
+		headers["References"] = ref
+	}
 
 	var b strings.Builder
 	for k, v := range headers {
@@ -107,6 +124,18 @@ func (e *Email) Send(ctx context.Context, msg Outbound) (Result, error) {
 		return Result{}, fmt.Errorf("smtp client: %w", err)
 	}
 	defer client.Close()
+
+	// Real relays (Gmail, SES, Mailgun) require STARTTLS + auth; Mailpit (dev)
+	// does neither, so this block is skipped when no user is configured —
+	// preserving the original plaintext dev path exactly.
+	if e.user != "" {
+		if err := client.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return Result{}, fmt.Errorf("smtp starttls: %w", err)
+		}
+		if err := client.Auth(smtp.PlainAuth("", e.user, e.pass, host)); err != nil {
+			return Result{}, fmt.Errorf("smtp auth: %w", err)
+		}
+	}
 
 	if err := client.Mail(e.from); err != nil {
 		return Result{}, fmt.Errorf("smtp MAIL FROM: %w", err)

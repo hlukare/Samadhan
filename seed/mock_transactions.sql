@@ -5,11 +5,20 @@
 --
 -- Idempotent — re-run safe.
 
+-- beneficiary_account is encrypted at rest: the literal rows below carry it as
+-- plaintext, and the wrapping SELECT encrypts it (+ blind index) on insert.
 INSERT INTO mock_transactions (
     rrn, customer_id, txn_type, amount_paise, status, failure_reason,
-    beneficiary_vpa, beneficiary_account, beneficiary_ifsc,
+    beneficiary_vpa, beneficiary_account_enc, beneficiary_account_bidx, beneficiary_ifsc,
     initiated_at, settled_at, reversed_at
-) VALUES
+)
+SELECT rrn, customer_id::uuid, txn_type, amount_paise, status, failure_reason,
+       beneficiary_vpa,
+       pgp_sym_encrypt(beneficiary_account, current_setting('app.enc_key')),
+       hmac(beneficiary_account, current_setting('app.enc_key'), 'sha256'),
+       beneficiary_ifsc,
+       initiated_at::timestamptz, settled_at::timestamptz, reversed_at::timestamptz
+  FROM (VALUES
 -- ============================================================================
 -- HAND-CURATED RRNs — referenced by smoke tests + demo_tickets.sh by name.
 -- ============================================================================
@@ -169,4 +178,7 @@ INSERT INTO mock_transactions (
 ('BP-2026-700002', NULL, 'upi', 220000, 'success', NULL,
  'electricity@paytm', NULL, NULL,
  '2026-05-18 19:00:00+05:30', '2026-05-18 19:00:01+05:30', NULL)
+) AS v(rrn, customer_id, txn_type, amount_paise, status, failure_reason,
+       beneficiary_vpa, beneficiary_account, beneficiary_ifsc,
+       initiated_at, settled_at, reversed_at)
 ON CONFLICT (rrn) DO NOTHING;

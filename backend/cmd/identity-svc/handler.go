@@ -132,6 +132,20 @@ func (h *handler) resolve(ctx context.Context, p *events.ComplaintsRawPayload) (
 			}, nil
 		}
 	}
+	if p.Sender.TelegramID != nil {
+		match, err := h.matchByIdentity(ctx, "telegram", *p.Sender.TelegramID)
+		if err != nil {
+			return nil, err
+		}
+		if match != nil {
+			return &resolution{
+				customerID:    match.customerID,
+				isStub:        match.isStub,
+				isNewCustomer: false,
+				matchedVia:    []string{"telegram"},
+			}, nil
+		}
+	}
 	return h.createStub(ctx, p)
 }
 
@@ -146,8 +160,14 @@ func (h *handler) matchByIdentity(ctx context.Context, identityType, value strin
 		SELECT i.customer_id, c.is_stub
 		  FROM identities i
 		  JOIN customers c ON c.id = i.customer_id
-		 WHERE i.type = $1 AND i.value = $2
-		   AND c.deleted_at IS NULL`,
+		 WHERE i.type = $1
+		   AND i.value_bidx = hmac($2, current_setting('app.enc_key'), 'sha256')
+		   AND c.deleted_at IS NULL
+		 -- Slice 3b: a handle may front several customers now. Resolve the ticket
+		 -- to one deterministically (real customer over stub, then oldest); the
+		 -- auth handler considers all CIFs behind the handle for balance look-ups.
+		 ORDER BY c.is_stub ASC, i.created_at ASC
+		 LIMIT 1`,
 		identityType, value,
 	).Scan(&m.customerID, &m.isStub)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -207,9 +227,12 @@ func (h *handler) createStub(ctx context.Context, p *events.ComplaintsRawPayload
 
 	if p.Sender.Phone != nil {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO identities (customer_id, type, value, source, verified_at)
-			VALUES ($1, 'phone', $2, $3, NOW())
-			ON CONFLICT (type, value) DO NOTHING`,
+			INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+			VALUES ($1, 'phone',
+			        pgp_sym_encrypt($2, current_setting('app.enc_key')),
+			        hmac($2, current_setting('app.enc_key'), 'sha256'),
+			        $3, NOW())
+			ON CONFLICT (customer_id, type, value_bidx) DO NOTHING`,
 			customerID, *p.Sender.Phone, p.Channel,
 		); err != nil {
 			return nil, fmt.Errorf("insert phone identity: %w", err)
@@ -217,12 +240,30 @@ func (h *handler) createStub(ctx context.Context, p *events.ComplaintsRawPayload
 	}
 	if p.Sender.Email != nil {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO identities (customer_id, type, value, source, verified_at)
-			VALUES ($1, 'email', $2, $3, NOW())
-			ON CONFLICT (type, value) DO NOTHING`,
+			INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+			VALUES ($1, 'email',
+			        pgp_sym_encrypt($2, current_setting('app.enc_key')),
+			        hmac($2, current_setting('app.enc_key'), 'sha256'),
+			        $3, NOW())
+			ON CONFLICT (customer_id, type, value_bidx) DO NOTHING`,
 			customerID, *p.Sender.Email, p.Channel,
 		); err != nil {
 			return nil, fmt.Errorf("insert email identity: %w", err)
+		}
+	}
+	// Telegram chat_id stored as an identity so the dispatcher resolves the
+	// reply destination (sendMessage) exactly like phone/email.
+	if p.Sender.TelegramID != nil {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO identities (customer_id, type, value_enc, value_bidx, source, verified_at)
+			VALUES ($1, 'telegram',
+			        pgp_sym_encrypt($2, current_setting('app.enc_key')),
+			        hmac($2, current_setting('app.enc_key'), 'sha256'),
+			        $3, NOW())
+			ON CONFLICT (customer_id, type, value_bidx) DO NOTHING`,
+			customerID, *p.Sender.TelegramID, p.Channel,
+		); err != nil {
+			return nil, fmt.Errorf("insert telegram identity: %w", err)
 		}
 	}
 
@@ -253,6 +294,9 @@ func senderToMap(s *events.Sender) map[string]any {
 	}
 	if s.TwitterHandle != nil {
 		m["twitter_handle"] = *s.TwitterHandle
+	}
+	if s.TelegramID != nil {
+		m["telegram_id"] = *s.TelegramID
 	}
 	if s.RawDisplayName != nil {
 		m["raw_display_name"] = *s.RawDisplayName
